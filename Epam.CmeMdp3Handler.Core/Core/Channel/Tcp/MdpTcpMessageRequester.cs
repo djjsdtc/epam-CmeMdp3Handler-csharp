@@ -36,7 +36,7 @@ namespace Epam.CmeMdp3Handler.Core.Channel.Tcp
         public const string DefaultPassword = "CME";
         public const int NumberOfSizeBytes = 2;
 
-        private const int RequestTimeoutInMsec = 4000;
+        internal const int RequestTimeoutInMsec = 4000;
         private const int LogonTemplateId = 15;
         private const int LogoutTemplateId = 16;
         private const int LogoutTextFieldId = 58;
@@ -109,7 +109,9 @@ namespace Epam.CmeMdp3Handler.Core.Channel.Tcp
                             {
                                 IMdpMessage firstMessage = firstMessageEnum.Current;
                                 int schemaId = firstMessage.GetSchemaId();
-                                firstMessage.SetMessageType(_mdpMessageTypes.GetMessageType(schemaId));
+                                var messageType = _mdpMessageTypes.GetMessageType(schemaId);
+                                if (messageType == null) return false;
+                                firstMessage.SetMessageType(messageType);
                                 Logger.LogWarning("The message {Message} has been received instead of logon", firstMessage);
                                 if (schemaId == LogoutTemplateId)
                                 {
@@ -162,6 +164,7 @@ namespace Epam.CmeMdp3Handler.Core.Channel.Tcp
             int read = _tcpChannel.Receive(_workBuffer, NumberOfSizeBytes);
             if (read < NumberOfSizeBytes) return null;
             int nextPacketSize = (_workBuffer[0] & 0xFF) | ((_workBuffer[1] & 0xFF) << 8); // little-endian UInt16
+            if (nextPacketSize < SbeConstants.MDP_HEADER_SIZE || nextPacketSize > _workBuffer.Length) return null;
             read = _tcpChannel.Receive(_workBuffer, nextPacketSize);
             if (read < nextPacketSize) return null;
             _mdpPacket.Buffer().WrapForParse(_workBuffer, nextPacketSize);

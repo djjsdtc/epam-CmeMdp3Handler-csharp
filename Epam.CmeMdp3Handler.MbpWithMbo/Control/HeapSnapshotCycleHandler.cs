@@ -40,6 +40,7 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
         public void Update(long totNumReports, long lastMsgSeqNumProcessed, int securityId, long noChunks, long currentChunk)
         {
+            if (currentChunk < 1 || currentChunk > noChunks || noChunks > int.MaxValue || totNumReports < 1 || totNumReports > int.MaxValue) return;
             if (_metaData == null || _metaDataSize != totNumReports)
             {
                 _metaDataSize = (int)totNumReports;

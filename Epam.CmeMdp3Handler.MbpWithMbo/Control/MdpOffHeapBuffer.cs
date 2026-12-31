@@ -11,7 +11,6 @@
  */
 
 using System;
-using System.Buffers.Binary;
 using Epam.CmeMdp3Handler.Sbe.Message;
 
 namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
@@ -20,58 +19,42 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
     /// Ring-buffer-style packet store used during gap recovery.
     ///
     /// Java: com.epam.cme.mdp3.control.MDPOffHeapBuffer
-    /// C# note: Java uses NativeBytesStore (Chronicle Bytes / off-heap direct memory)
-    ///          for zero-allocation packet storage. C# replaces this with a managed
-    ///          MdpPacket[] ring buffer using byte[] copies via ISbeBuffer.CopyFrom.
-    ///          The sentinel value Integer.MAX_VALUE (2147483647) is preserved.
-    ///          The "empty" packet is initialised by writing the sentinel directly into
-    ///          the first 4 bytes of the underlying byte[] (little-endian UInt32 at
-    ///          MESSAGE_SEQ_NUM_OFFSET=0), matching the Java NativeBytesStore.writeUnsignedInt.
+    /// Allocate storage only for occupied slots and reuse it across recovery cycles.
+    /// A zero length marks an empty slot, leaving the entire UInt32 sequence range usable.
     /// </summary>
     public class MdpOffHeapBuffer : IMdpOffHeapBuffer
     {
-        private const long UndefinedValue = int.MaxValue; // UNDEFINED_VALUE sentinel (Integer.MAX_VALUE)
-
-        private readonly MdpPacket[] _data;
-        private readonly MdpPacket _resultPacket = MdpPacket.Allocate();
-        private readonly MdpPacket _emptyPacket;
+        private readonly MdpPacket?[] _data;
+        private readonly MdpPacket _resultPacket = MdpPacket.Instance();
         private long _lastMsgSeqNum = 0;
 
         public MdpOffHeapBuffer(int capacity)
         {
-            // Build an "empty" packet whose MsgSeqNum == UndefinedValue
-            _emptyPacket = MdpPacket.Allocate();
-            WriteSentinel(_emptyPacket);
-
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
             _data = new MdpPacket[capacity];
-            for (int i = 0; i < capacity; i++)
-            {
-                MdpPacket mdpPacket = MdpPacket.Allocate();
-                Copy(_emptyPacket, mdpPacket);
-                _data[i] = mdpPacket;
-            }
         }
 
         public bool Exist(long msgSeqNum)
         {
-            MdpPacket packet = _data[Index(msgSeqNum)];
-            return !IsPacketEmpty(packet);
+            var packet = _data[Index(msgSeqNum)];
+            return packet != null && packet.GetPacketSize() > 0 && packet.GetMsgSeqNum() == msgSeqNum;
         }
 
         public MdpPacket? Remove(long msgSeqNum)
         {
-            MdpPacket nextPacket = _data[Index(msgSeqNum)];
-            if (IsPacketEmpty(nextPacket))
-                return null;
-
-            Copy(nextPacket, _resultPacket);
-            Copy(_emptyPacket, nextPacket);
+            if (!Exist(msgSeqNum)) return null;
+            var nextPacket = _data[Index(msgSeqNum)]!;
+            _resultPacket.Buffer().CopyFrom(nextPacket.Buffer());
+            nextPacket.Length(0);
             return _resultPacket;
         }
 
         public void Add(long msgSeqNum, MdpPacket packet)
         {
-            Copy(packet, _data[Index(msgSeqNum)]);
+            var slot = _data[Index(msgSeqNum)] ??= new MdpPacket(new SbeBufferImpl());
+            // A late A/B duplicate must not evict a newer packet after wraparound.
+            if (slot.GetPacketSize() > 0 && slot.GetMsgSeqNum() >= msgSeqNum) return;
+            slot.Buffer().CopyFrom(packet.Buffer());
             if (msgSeqNum > _lastMsgSeqNum)
                 _lastMsgSeqNum = msgSeqNum;
         }
@@ -80,38 +63,15 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
         public void Clear()
         {
-            for (int i = 0; i < _data.Length; i++)
-                Copy(_emptyPacket, _data[i]);
+            foreach (var packet in _data) packet?.Length(0);
             _lastMsgSeqNum = 0;
         }
 
         public void Clear(long msgSeqNum)
         {
-            Copy(_emptyPacket, _data[Index(msgSeqNum)]);
+            if (Exist(msgSeqNum)) _data[Index(msgSeqNum)]!.Length(0);
         }
 
         private int Index(long msgSeqNum) => (int)(msgSeqNum % _data.Length);
-
-        private static void Copy(MdpPacket from, MdpPacket to)
-        {
-            to.Buffer().CopyFrom(from.Buffer());
-            to.Length(from.GetPacketSize());
-        }
-
-        private static bool IsPacketEmpty(MdpPacket mdpPacket) =>
-            mdpPacket.GetMsgSeqNum() == UndefinedValue;
-
-        /// <summary>
-        /// Writes the sentinel value (Integer.MAX_VALUE as little-endian UInt32) at offset 0
-        /// of the packet buffer, so that GetMsgSeqNum() returns UndefinedValue.
-        /// </summary>
-        private static void WriteSentinel(MdpPacket packet)
-        {
-            // Allocate a small byte[] with just the sentinel at position 0
-            byte[] sentinel = new byte[SbeConstants.MDP_PACKET_MAX_SIZE];
-            BinaryPrimitives.WriteUInt32LittleEndian(sentinel.AsSpan(SbeConstants.MESSAGE_SEQ_NUM_OFFSET), (uint)UndefinedValue);
-            packet.Buffer().WrapForParse(sentinel, SbeConstants.MDP_PACKET_MAX_SIZE);
-            packet.Length(SbeConstants.MDP_PACKET_MAX_SIZE);
-        }
     }
 }

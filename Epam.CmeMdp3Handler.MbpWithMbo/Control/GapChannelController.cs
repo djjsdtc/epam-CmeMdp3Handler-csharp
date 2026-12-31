@@ -46,18 +46,18 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
         private readonly ISnapshotCycleHandler _mboCycleHandler;
         private readonly ISnapshotCycleHandler _mbpCycleHandler;
         private long _lastProcessedSeqNum;
-        private long _smallestSnapshotSequence;
-        private long _highestSnapshotSequence;
         private bool _wasChannelResetInPrcdPacket;
-        private ChannelState _currentState = ChannelState.INITIAL;
+        private volatile ChannelState _currentState = ChannelState.INITIAL;
         private readonly MdpMessageTypes _mdpMessageTypes;
         private bool _receivingCycle = false;
         private readonly IList<IChannelListener> _channelListeners;
-        private readonly TcpRecoveryProcessor? _tcpRecoveryProcessor;
+        private readonly ITcpMessageRequester? _tcpMessageRequester;
+        private readonly MdpFeedContext _replayContext = new(Feed.A, FeedType.I);
+        private bool _tcpPending;
         private int _numberOfTcpAttempts;
         private long _packetsInBufferDuringInitialOrOutOfSync = 0;
-        private readonly IList<int>? _mboIncrementMessageTemplateIds;
-        private readonly IList<int>? _mboSnapshotMessageTemplateIds;
+        private readonly IList<int> _mboIncrementMessageTemplateIds;
+        private readonly IList<int> _mboSnapshotMessageTemplateIds;
 
         public GapChannelController(IList<IChannelListener> channelListeners, IChannelController target,
             ISnapshotRecoveryManager snapshotRecoveryManager, IMdpOffHeapBuffer buffer, int gapThreshold,
@@ -76,22 +76,14 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             _mdpMessageTypes = mdpMessageTypes;
             _mboCycleHandler = mboCycleHandler;
             _mbpCycleHandler = mbpCycleHandler;
-            if (tcpMessageRequester != null)
-            {
-                ITcpPacketListener tcpPacketListener = new TcpPacketListenerImpl(this);
-                _tcpRecoveryProcessor = new TcpRecoveryProcessor(tcpMessageRequester, tcpPacketListener, this);
-            }
-            _mboIncrementMessageTemplateIds = mboIncrementMessageTemplateIds;
-            _mboSnapshotMessageTemplateIds = mboSnapshotMessageTemplateIds;
+            _tcpMessageRequester = tcpMessageRequester;
+            _mboIncrementMessageTemplateIds = mboIncrementMessageTemplateIds ?? new[] { IMdpChannelController.MboIncrementMessageTemplateId43, IMdpChannelController.MboIncrementMessageTemplateId47 };
+            _mboSnapshotMessageTemplateIds = mboSnapshotMessageTemplateIds ?? new[] { IMdpChannelController.MboSnapshotMessageTemplateId44, IMdpChannelController.MboSnapshotMessageTemplateId53 };
         }
 
-        public IList<int> GetMboIncrementMessageTemplateIds() =>
-            _mboIncrementMessageTemplateIds
-            ?? new List<int> { IMdpChannelController.MboIncrementMessageTemplateId43, IMdpChannelController.MboIncrementMessageTemplateId47 };
+        public IList<int> GetMboIncrementMessageTemplateIds() => _mboIncrementMessageTemplateIds;
 
-        public IList<int> GetMboSnapshotMessageTemplateIds() =>
-            _mboSnapshotMessageTemplateIds
-            ?? new List<int> { IMdpChannelController.MboSnapshotMessageTemplateId44, IMdpChannelController.MboSnapshotMessageTemplateId53 };
+        public IList<int> GetMboSnapshotMessageTemplateIds() => _mboSnapshotMessageTemplateIds;
 
         public void HandleSnapshotPacket(MdpFeedContext feedContext, MdpPacket mdpPacket)
         {
@@ -103,75 +95,66 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             }
             lock (_lock)
             {
-                if (mdpPacket.GetMsgSeqNum() == 1)
+                if (_currentState == ChannelState.SYNC)
                 {
-                    if (_receivingCycle)
-                    {
-                        _smallestSnapshotSequence = _mboCycleHandler.GetSmallestSnapshotSequence();
-                        _highestSnapshotSequence = _mboCycleHandler.GetHighestSnapshotSequence();
-                        if (_smallestSnapshotSequence != ISnapshotCycleHandler.SnapshotSequenceUndefined
-                            && _highestSnapshotSequence != ISnapshotCycleHandler.SnapshotSequenceUndefined
-                            && _mbpCycleHandler.GetSmallestSnapshotSequence() != ISnapshotCycleHandler.SnapshotSequenceUndefined
-                            && _mbpCycleHandler.GetHighestSnapshotSequence() != ISnapshotCycleHandler.SnapshotSequenceUndefined)
-                        {
-                            if (_mbpCycleHandler.GetSmallestSnapshotSequence() != _smallestSnapshotSequence
-                                || _mbpCycleHandler.GetHighestSnapshotSequence() != _highestSnapshotSequence)
-                            {
-                                Log.LogError("MBP(Highest '{MbpHigh}', Smallest '{MbpSmall}') and MBO(Highest '{MboHigh}', Smallest '{MboSmall}') snapshots are not synchronized",
-                                    _mbpCycleHandler.GetHighestSnapshotSequence(), _mbpCycleHandler.GetSmallestSnapshotSequence(),
-                                    _mboCycleHandler.GetHighestSnapshotSequence(), _mboCycleHandler.GetSmallestSnapshotSequence());
-                            }
-                            _lastProcessedSeqNum = _highestSnapshotSequence;
-                            _snapshotRecoveryManager.StopRecovery();
-                            SwitchState(ChannelState.SYNC);
-                            if (Log.IsEnabled(LogLevel.Information))
-                            {
-                                Log.LogInformation("{Count} Packets added to buffer during initial or outofsync event", _packetsInBufferDuringInitialOrOutOfSync);
-                            }
-                            _packetsInBufferDuringInitialOrOutOfSync = 0;
-                            ProcessMessagesFromBuffer(feedContext);
-                            _receivingCycle = false;
-                            _numberOfTcpAttempts = 0;
-                        }
-                    }
-                    else
-                    {
-                        _mboCycleHandler.Reset();
-                        _mbpCycleHandler.Reset();
-                        _receivingCycle = true;
-                    }
+                    _snapshotRecoveryManager.StopRecovery();
+                    return;
                 }
+                if (_currentState is not (ChannelState.INITIAL or ChannelState.OUTOFSYNC) || _tcpPending) return;
+                if (pkgSequence == 1)
+                {
+                    if (_receivingCycle && TryCompleteSnapshot()) return;
+                    // Never fill missing reports or chunks with data from another cycle.
+                    _mboCycleHandler.Reset();
+                    if (_mbpCycleHandler != _mboCycleHandler) _mbpCycleHandler.Reset();
+                    _receivingCycle = true;
+                }
+                if (!_receivingCycle) return;
 
-                switch (_currentState)
+                // Mark the cycle valid only after decoding and dispatch both succeed.
+                _receivingCycle = false;
+                foreach (IMdpMessage mdpMessage in mdpPacket)
                 {
-                    case ChannelState.INITIAL:
-                    case ChannelState.OUTOFSYNC:
-                        if (_receivingCycle)
-                        {
-                            foreach (IMdpMessage mdpMessage in mdpPacket)
-                            {
-                                ((IMdpChannelController)this).UpdateSemanticMsgType(_mdpMessageTypes, mdpMessage);
-                                long lastMsgSeqNumProcessed = mdpMessage.GetUInt32(MdConstants.LAST_MSG_SEQ_NUM_PROCESSED);
-                                int securityId = mdpMessage.GetInt32(MdConstants.SECURITY_ID);
-                                long totNumReports = mdpMessage.GetUInt32(MdConstants.TOT_NUM_REPORTS);
-                                if (((IMdpChannelController)this).IsMboSnapshot(mdpMessage))
-                                {
-                                    long noChunks = mdpMessage.GetUInt32(MdConstants.NO_CHUNKS);
-                                    long currentChunk = mdpMessage.GetUInt32(MdConstants.CURRENT_CHUNK);
-                                    _mboCycleHandler.Update(totNumReports, lastMsgSeqNumProcessed, securityId, noChunks, currentChunk);
-                                }
-                                else
-                                {
-                                    _mbpCycleHandler.Update(totNumReports, lastMsgSeqNumProcessed, securityId, 1, 1);
-                                }
-                            }
-                            _target.HandleSnapshotPacket(feedContext, mdpPacket);
-                        }
-                        break;
-                    default:
-                        break;
+                    ((IMdpChannelController)this).UpdateSemanticMsgType(_mdpMessageTypes, mdpMessage);
+                    if (!IMdpChannelController.IsRecoverySnapshot(mdpMessage)) continue;
+                    long lastProcessed = mdpMessage.GetUInt32(MdConstants.LAST_MSG_SEQ_NUM_PROCESSED);
+                    int securityId = mdpMessage.GetInt32(MdConstants.SECURITY_ID);
+                    long reports = mdpMessage.GetUInt32(MdConstants.TOT_NUM_REPORTS);
+                    bool mbo = ((IMdpChannelController)this).IsMboSnapshot(mdpMessage);
+                    long chunks = mbo ? mdpMessage.GetUInt32(MdConstants.NO_CHUNKS) : 1;
+                    long chunk = mbo ? mdpMessage.GetUInt32(MdConstants.CURRENT_CHUNK) : 1;
+                    if (chunk < 1 || chunk > chunks || chunks > int.MaxValue || reports < 1 || reports > int.MaxValue)
+                    {
+                        Log.LogWarning("Invalid snapshot dimensions for {SecurityId}: {Chunk}/{Chunks}, reports={Reports}", securityId, chunk, chunks, reports);
+                        return;
+                    }
+                    (mbo ? _mboCycleHandler : _mbpCycleHandler).Update(reports, lastProcessed, securityId, chunks, chunk);
                 }
+                _target.HandleSnapshotPacket(feedContext, mdpPacket);
+                _receivingCycle = true;
             }
+        }
+
+        private bool TryCompleteSnapshot()
+        {
+            long low = _mboCycleHandler.GetSmallestSnapshotSequence();
+            long high = _mboCycleHandler.GetHighestSnapshotSequence();
+            if (low == ISnapshotCycleHandler.SnapshotSequenceUndefined || high < _lastProcessedSeqNum) return false;
+            if (_mbpCycleHandler != _mboCycleHandler &&
+                (_mbpCycleHandler.GetSmallestSnapshotSequence() != low || _mbpCycleHandler.GetHighestSnapshotSequence() != high))
+            {
+                Log.LogWarning("Channel {Channel}: MBP/MBO snapshot ranges do not match; waiting for another cycle", _channelId);
+                return false;
+            }
+            // A snapshot is usable only if all buffered packets after its cutoff can be replayed.
+            if (!HasContiguousTail(high)) return false;
+            _receivingCycle = false;
+            _lastProcessedSeqNum = high;
+            ProcessMessagesFromBuffer(_replayContext);
+            _snapshotRecoveryManager.StopRecovery();
+            Log.LogInformation("Channel {Channel}: recovered after buffering {Count} packets", _channelId, _packetsInBufferDuringInitialOrOutOfSync);
+            FinishRecovery();
+            return true;
         }
 
         public void HandleIncrementalPacket(MdpFeedContext feedContext, MdpPacket mdpPacket)
@@ -209,22 +192,21 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
                                 if (Log.IsEnabled(LogLevel.Information))
                                 {
                                     Log.LogInformation("Past gap of {GapThreshold} expected {Expected} current {Current}, lost count {Lost}",
-                                        _gapThreshold, expectedSequence, pkgSequence, (pkgSequence - 1) - expectedSequence);
+                                        _gapThreshold, expectedSequence, pkgSequence, pkgSequence - expectedSequence);
                                 }
                                 SwitchState(ChannelState.OUTOFSYNC);
-                                long amountOfLostMessages = (pkgSequence - 1) - expectedSequence;
+                                long amountOfLostMessages = pkgSequence - expectedSequence;
                                 if (_numberOfTcpAttempts < _maxNumberOfTcpAttempts
-                                    && amountOfLostMessages < ITcpMessageRequester.MaxAvailableMessages
-                                    && _tcpRecoveryProcessor != null)
+                                    && amountOfLostMessages <= ITcpMessageRequester.MaxAvailableMessages
+                                    && _tcpMessageRequester != null)
                                 {
                                     if (Log.IsEnabled(LogLevel.Trace))
                                     {
                                         Log.LogTrace("TCP Replay request gap {Begin}:{End} TCP Attempts: {Attempts}",
                                             expectedSequence, pkgSequence - 1, _numberOfTcpAttempts);
                                     }
-                                    _tcpRecoveryProcessor.SetBeginSeqNo(expectedSequence);
-                                    _tcpRecoveryProcessor.SetEndSeqNo(pkgSequence - 1);
-                                    ThreadPool.QueueUserWorkItem(_ => _tcpRecoveryProcessor.Run());
+                                    _tcpPending = true;
+                                    ThreadPool.QueueUserWorkItem(_ => RecoverFromTcp(expectedSequence, pkgSequence - 1));
                                     _numberOfTcpAttempts++;
                                 }
                                 else
@@ -245,6 +227,7 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
                     case ChannelState.INITIAL:
                     case ChannelState.OUTOFSYNC:
+                        if (pkgSequence <= _lastProcessedSeqNum) return;
                         _buffer.Add(pkgSequence, mdpPacket);
                         _packetsInBufferDuringInitialOrOutOfSync++;
                         if (Log.IsEnabled(LogLevel.Trace))
@@ -260,14 +243,24 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             }
         }
 
+        internal void RecoverIdleFeed()
+        {
+            lock (_lock)
+            {
+                if (_currentState is ChannelState.CLOSING or ChannelState.CLOSED || _tcpPending) return;
+                if (_currentState == ChannelState.SYNC) SwitchState(ChannelState.OUTOFSYNC);
+                _snapshotRecoveryManager.StartRecovery();
+            }
+        }
+
         public void PreClose()
         {
-            SwitchState(ChannelState.CLOSING);
+            lock (_lock) SwitchState(ChannelState.CLOSING);
         }
 
         public void Close()
         {
-            SwitchState(ChannelState.CLOSED);
+            lock (_lock) SwitchState(ChannelState.CLOSED);
         }
 
         public ChannelState GetState() => _currentState;
@@ -281,8 +274,9 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
                 channelListener.OnBeforeChannelReset(_channelId, resetMessage);
 
             _lastProcessedSeqNum = 0;
-            _smallestSnapshotSequence = 0;
-            _highestSnapshotSequence = 0;
+            _receivingCycle = false;
+            _packetsInBufferDuringInitialOrOutOfSync = 0;
+            _numberOfTcpAttempts = 0;
             _buffer.Clear();
             _wasChannelResetInPrcdPacket = true;
             if (_currentState != ChannelState.SYNC)
@@ -306,70 +300,76 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
         private void SwitchState(ChannelState newState)
         {
-            Log.LogDebug("Channel '{ChannelId}' has changed its state from '{PrevState}' to '{NewState}'", _channelId, _currentState, newState);
-            foreach (IChannelListener listener in _channelListeners)
-                listener.OnChannelStateChanged(_channelId, _currentState, newState);
+            var previous = _currentState;
             _currentState = newState;
+            Log.LogDebug("Channel '{ChannelId}' has changed its state from '{PrevState}' to '{NewState}'", _channelId, previous, newState);
+            foreach (IChannelListener listener in _channelListeners)
+                listener.OnChannelStateChanged(_channelId, previous, newState);
+        }
+
+        private bool HasContiguousTail(long cutoff)
+        {
+            for (long seq = cutoff + 1; seq <= _buffer.GetLastMsgSeqNum(); seq++)
+                if (!_buffer.Exist(seq)) return false;
+            return true;
         }
 
         private void ProcessMessagesFromBuffer(MdpFeedContext feedContext)
         {
-            for (long expectedSequence = _lastProcessedSeqNum + 1; expectedSequence <= _buffer.GetLastMsgSeqNum(); expectedSequence++)
+            // Never advance across a missing packet, even when later packets are available.
+            while (_lastProcessedSeqNum < _buffer.GetLastMsgSeqNum())
             {
-                MdpPacket? mdpPacket = _buffer.Remove(expectedSequence);
-                if (mdpPacket != null)
+                var packet = _buffer.Remove(_lastProcessedSeqNum + 1);
+                if (packet == null) return;
+                _target.HandleIncrementalPacket(feedContext, packet);
+                if (_wasChannelResetInPrcdPacket)
                 {
-                    _target.HandleIncrementalPacket(feedContext, mdpPacket);
-                    _lastProcessedSeqNum = mdpPacket.GetMsgSeqNum();
+                    _wasChannelResetInPrcdPacket = false;
+                    return;
                 }
+                _lastProcessedSeqNum++;
             }
         }
 
-        private sealed class TcpRecoveryProcessor
+        private void FinishRecovery()
         {
-            private readonly ITcpMessageRequester _tcpMessageRequester;
-            private readonly ITcpPacketListener _tcpPacketListener;
-            private long _beginSeqNo;
-            private long _endSeqNo;
-            private readonly MdpFeedContext _feedContext;
-            private readonly GapChannelController _controller;
+            _packetsInBufferDuringInitialOrOutOfSync = 0;
+            _numberOfTcpAttempts = 0;
+            if (_currentState is ChannelState.INITIAL or ChannelState.OUTOFSYNC)
+                SwitchState(ChannelState.SYNC);
+        }
 
-            public TcpRecoveryProcessor(ITcpMessageRequester tcpMessageRequester,
-                ITcpPacketListener tcpPacketListener, GapChannelController controller)
+        private void RecoverFromTcp(long begin, long end)
+        {
+            try
             {
-                _tcpMessageRequester = tcpMessageRequester;
-                _tcpPacketListener = tcpPacketListener;
-                _controller = controller;
-                _feedContext = new MdpFeedContext(Feed.A, FeedType.I);
+                _tcpMessageRequester!.AskForLostMessages(begin, end, new TcpPacketListenerImpl(this));
             }
-
-            public void Run()
+            catch (Exception e)
             {
-                try
+                Log.LogError(e, "Channel {Channel}: TCP replay failed", _channelId);
+            }
+            lock (_lock)
+            {
+                _tcpPending = false;
+                if (_currentState != ChannelState.OUTOFSYNC) return;
+                // A successful logout does not prove every packet arrived. UDP may also
+                // have filled the entire gap while the TCP request was outstanding.
+                if (HasContiguousTail(_lastProcessedSeqNum))
                 {
-                    bool result = _tcpMessageRequester.AskForLostMessages(_beginSeqNo, _endSeqNo, _tcpPacketListener);
-                    if (result)
+                    try
                     {
-                        lock (_controller._lock)
-                        {
-                            _controller.SwitchState(ChannelState.SYNC);
-                            _controller.ProcessMessagesFromBuffer(_feedContext);
-                            _controller._numberOfTcpAttempts = 0;
-                        }
+                        ProcessMessagesFromBuffer(_replayContext);
+                        FinishRecovery();
+                        return;
                     }
-                    else
+                    catch (Exception e)
                     {
-                        _controller._snapshotRecoveryManager.StartRecovery();
+                        Log.LogError(e, "Channel {Channel}: failed to replay recovered packets", _channelId);
                     }
                 }
-                catch (Exception e)
-                {
-                    Log.LogError(e, "{Message}", e.Message);
-                }
+                _snapshotRecoveryManager.StartRecovery();
             }
-
-            public void SetBeginSeqNo(long beginSeqNo) { _beginSeqNo = beginSeqNo; }
-            public void SetEndSeqNo(long endSeqNo) { _endSeqNo = endSeqNo; }
         }
 
         private sealed class TcpPacketListenerImpl : ITcpPacketListener

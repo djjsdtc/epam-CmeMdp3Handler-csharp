@@ -11,7 +11,6 @@
  */
 
 using System.Collections.Generic;
-using Epam.CmeMdp3Handler.Sbe.Message.Meta;
 using Epam.CmeMdp3Handler.Sbe.Schema;
 
 namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
@@ -45,9 +44,16 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
         void UpdateSemanticMsgType(MdpMessageTypes mdpMessageTypes, IMdpMessage mdpMessage)
         {
             int schemaId = mdpMessage.GetSchemaId();
-            MdpMessageType messageType = mdpMessageTypes.GetMessageType(schemaId);
+            var messageType = mdpMessageTypes.GetMessageType(schemaId)
+                ?? throw new System.InvalidOperationException($"Unknown MDP template {schemaId}");
             mdpMessage.SetMessageType(messageType);
         }
+
+        // Heartbeats and auxiliary snapshot templates do not carry all recovery fields.
+        internal static bool IsRecoverySnapshot(IMdpMessage message) =>
+            message.GetSemanticMsgType() == SemanticMsgType.MarketDataSnapshotFullRefresh &&
+            message.HasField(MdConstants.LAST_MSG_SEQ_NUM_PROCESSED) &&
+            message.HasField(MdConstants.SECURITY_ID) && message.HasField(MdConstants.TOT_NUM_REPORTS);
 
         /// <summary>Returns true if the message is an incremental refresh.</summary>
         bool IsIncrementalMessageSupported(IMdpMessage mdpMessage)

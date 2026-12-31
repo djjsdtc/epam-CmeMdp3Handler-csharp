@@ -41,11 +41,13 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
         private readonly IInstrumentObserver _instrumentObserver;
         private readonly IList<Action<IMdpMessage>> _emptyBookConsumers;
         private readonly string _channelId;
-        private readonly IList<int>? _mboIncrementMessageTemplateIds;
-        private readonly IList<int>? _mboSnapshotMessageTemplateIds;
+        private readonly IList<int> _mboIncrementMessageTemplateIds;
+        private readonly IList<int> _mboSnapshotMessageTemplateIds;
 
         // Reusable set for tracking security IDs within a single packet (like IntHashSet)
         private readonly HashSet<int> _securityIds = new();
+        private readonly HashSet<char> _unknownEntryTypes = new();
+        private bool _warnedInvalidReference;
 
         public ChannelControllerRouter(string channelId, IInstrumentManager instrumentManager,
             MdpMessageTypes mdpMessageTypes, IList<IChannelListener> channelListeners,
@@ -58,23 +60,20 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             _channelListeners = channelListeners;
             _instrumentObserver = instrumentObserver;
             _emptyBookConsumers = emptyBookConsumers;
-            _mboIncrementMessageTemplateIds = mboIncrementMessageTemplateIds;
-            _mboSnapshotMessageTemplateIds = mboSnapshotMessageTemplateIds;
+            _mboIncrementMessageTemplateIds = mboIncrementMessageTemplateIds ?? new[] { IMdpChannelController.MboIncrementMessageTemplateId43, IMdpChannelController.MboIncrementMessageTemplateId47 };
+            _mboSnapshotMessageTemplateIds = mboSnapshotMessageTemplateIds ?? new[] { IMdpChannelController.MboSnapshotMessageTemplateId44, IMdpChannelController.MboSnapshotMessageTemplateId53 };
         }
 
-        public IList<int> GetMboIncrementMessageTemplateIds() =>
-            _mboIncrementMessageTemplateIds
-            ?? new List<int> { IMdpChannelController.MboIncrementMessageTemplateId43, IMdpChannelController.MboIncrementMessageTemplateId47 };
+        public IList<int> GetMboIncrementMessageTemplateIds() => _mboIncrementMessageTemplateIds;
 
-        public IList<int> GetMboSnapshotMessageTemplateIds() =>
-            _mboSnapshotMessageTemplateIds
-            ?? new List<int> { IMdpChannelController.MboSnapshotMessageTemplateId44, IMdpChannelController.MboSnapshotMessageTemplateId53 };
+        public IList<int> GetMboSnapshotMessageTemplateIds() => _mboSnapshotMessageTemplateIds;
 
         public void HandleSnapshotPacket(MdpFeedContext feedContext, MdpPacket mdpPacket)
         {
             foreach (IMdpMessage mdpMessage in mdpPacket)
             {
                 ((IMdpChannelController)this).UpdateSemanticMsgType(_mdpMessageTypes, mdpMessage);
+                if (!IMdpChannelController.IsRecoverySnapshot(mdpMessage)) continue;
                 int securityId = GetSecurityId(mdpMessage);
                 InstrumentController? instrumentController = _instrumentManager.GetInstrumentController(securityId);
                 if (instrumentController != null)
@@ -151,13 +150,21 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             if (((IMdpChannelController)this).IsIncrementalMessageSupported(mdpMessage))
             {
                 _securityIds.Clear();
+                // Only template 4 resets channel sequence state. A book-level 'J' must
+                // reach the subscriber for that SecurityID, including on the MBO feed.
+                if (mdpMessage.GetSchemaId() == 4)
+                {
+                    foreach (var consumer in _emptyBookConsumers) consumer(mdpMessage);
+                    return;
+                }
                 if (((IMdpChannelController)this).IsIncrementOnlyForMbo(mdpMessage))
                 {
-                    mdpMessage.GetGroup(MdConstants.NO_MD_ENTRIES, mdpGroup);
+                    if (!mdpMessage.GetGroup(MdConstants.NO_MD_ENTRIES, mdpGroup)) return;
                     while (mdpGroup.HasNext())
                     {
                         mdpGroup.Next();
                         mdpGroup.GetEntry(mdpGroupEntry);
+                        if (!IsKnownEntry(mdpGroupEntry)) continue;
                         int securityId = GetSecurityId(mdpGroupEntry);
                         _securityIds.Add(securityId);
                         RouteMboEntry(securityId, mdpMessage, mdpGroupEntry, null, msgSeqNum);
@@ -165,36 +172,35 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
                 }
                 else
                 {
-                    if (mdpMessage.GetGroup(MdConstants.NO_MD_ENTRIES, _noMdEntriesGroup))
+                    if (!mdpMessage.GetGroup(MdConstants.NO_MD_ENTRIES, _noMdEntriesGroup)
+                        || !_noMdEntriesGroup.HasField(MdConstants.SECURITY_ID)
+                        || !_noMdEntriesGroup.HasField(MdConstants.INCR_RFRSH_MD_ENTRY_TYPE)) return;
+                    while (_noMdEntriesGroup.HasNext())
                     {
-                        while (_noMdEntriesGroup.HasNext())
-                        {
-                            _noMdEntriesGroup.Next();
-                            _noMdEntriesGroup.GetEntry(_mdEntry);
-                            MDEntryType mdEntryType = MDEntryTypeExtensions.FromFIX(_mdEntry.GetChar(MdConstants.INCR_RFRSH_MD_ENTRY_TYPE));
-                            if (mdEntryType == MDEntryType.EmptyBook)
-                            {
-                                foreach (Action<IMdpMessage> consumer in _emptyBookConsumers)
-                                    consumer(mdpMessage);
-                            }
-                            else
-                            {
-                                int securityId = _mdEntry.GetInt32(MdConstants.SECURITY_ID);
-                                _securityIds.Add(securityId);
-                                RouteMbpEntry(securityId, mdpMessage, _mdEntry, msgSeqNum);
-                            }
-                        }
+                        _noMdEntriesGroup.Next();
+                        _noMdEntriesGroup.GetEntry(_mdEntry);
+                        if (!IsKnownEntry(_mdEntry)) continue;
+                        int securityId = GetSecurityId(_mdEntry);
+                        _securityIds.Add(securityId);
+                        RouteMbpEntry(securityId, mdpMessage, _mdEntry, msgSeqNum);
                     }
 
-                    if (mdpMessage.GetGroup(MdConstants.NO_ORDER_ID_ENTRIES, mdpGroup) && IsOrderEntityContainsReference(mdpGroup, mdpGroupEntry))
+                    if (mdpMessage.GetGroup(MdConstants.NO_ORDER_ID_ENTRIES, mdpGroup) && mdpGroup.HasField(MdConstants.REFERENCE_ID))
                     {
                         while (mdpGroup.HasNext())
                         {
-                            mdpMessage.GetGroup(MdConstants.NO_MD_ENTRIES, _noMdEntriesGroup);
                             mdpGroup.Next();
                             mdpGroup.GetEntry(mdpGroupEntry);
                             short entryNum = mdpGroupEntry.GetUInt8(MdConstants.REFERENCE_ID);
+                            if (entryNum < 1 || entryNum > _noMdEntriesGroup.GetNumInGroup() || mdpGroupEntry.IsNull(MdConstants.REFERENCE_ID))
+                            {
+                                if (!_warnedInvalidReference)
+                                    Logger.LogWarning("Channel {Channel}: skipping invalid order ReferenceID {Reference} in packet {Sequence}", _channelId, entryNum, msgSeqNum);
+                                _warnedInvalidReference = true;
+                                continue;
+                            }
                             _noMdEntriesGroup.GetEntry(entryNum, _mdEntry);
+                            if (!IsKnownEntry(_mdEntry)) continue;
                             int securityId = _mdEntry.GetInt32(MdConstants.SECURITY_ID);
                             _securityIds.Add(securityId);
                             RouteMboEntry(securityId, mdpMessage, mdpGroupEntry, _mdEntry, msgSeqNum);
@@ -205,16 +211,13 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
             }
         }
 
-        /// <summary>
-        /// Returns true if it is not a TradeSummary order entity.
-        /// </summary>
-        private static bool IsOrderEntityContainsReference(IMdpGroup mdpGroup, IMdpGroupEntry mdpGroupEntry)
+        private bool IsKnownEntry(IMdpGroupEntry entry)
         {
-            if (mdpGroup.HasNext())
-            {
-                mdpGroup.GetEntry(1, mdpGroupEntry);
-                return mdpGroupEntry.HasField(MdConstants.REFERENCE_ID);
-            }
+            char value = entry.GetChar(MdConstants.INCR_RFRSH_MD_ENTRY_TYPE);
+            if (MDEntryTypeExtensions.FromFIX(value) != MDEntryType.Unknown) return true;
+            if (_unknownEntryTypes.Add(value))
+                Logger.LogWarning("Channel {Channel}: skipping unknown incremental MDEntryType (269) 0x{Code:X2} for security {SecurityId}",
+                    _channelId, (int)value, GetSecurityId(entry));
             return false;
         }
 

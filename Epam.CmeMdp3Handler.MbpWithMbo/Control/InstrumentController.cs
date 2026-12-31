@@ -24,7 +24,7 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
         private readonly IList<IChannelListener> _listeners;
         private readonly string _channelId;
         private readonly int _securityId;
-        private string? _secDesc;
+        private volatile string? _secDesc;
         private volatile bool _enable = true;
 
         public InstrumentController(IList<IChannelListener> listeners, string channelId, int securityId, string? secDesc)

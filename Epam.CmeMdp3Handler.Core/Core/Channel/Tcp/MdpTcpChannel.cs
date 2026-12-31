@@ -50,6 +50,8 @@ namespace Epam.CmeMdp3Handler.Core.Channel.Tcp
                     _tcpClient = new TcpClient();
                     _tcpClient.Connect(new IPEndPoint(IPAddress.Parse(hostIp), _cfg.Port));
                     _stream = _tcpClient.GetStream();
+                    _stream.ReadTimeout = MdpTcpMessageRequester.RequestTimeoutInMsec;
+                    _stream.WriteTimeout = MdpTcpMessageRequester.RequestTimeoutInMsec;
                     Logger.LogDebug("Connected to {Host}:{Port}", hostIp, _cfg.Port);
                     return true;
                 }
@@ -83,10 +85,9 @@ namespace Epam.CmeMdp3Handler.Core.Channel.Tcp
         public int Receive(byte[] buffer, int length)
         {
             if (_stream == null) throw new IOException("Not connected");
-            int bytesRead = _stream.Read(buffer, 0, length);
-            if (bytesRead < 0)
-                throw new EndOfStreamException($"Length of last received bytes is less than zero '{bytesRead}'");
-            return bytesRead;
+            // Both the length prefix and the packet body may span multiple TCP reads.
+            _stream.ReadExactly(buffer, 0, length);
+            return length;
         }
 
         public MdpFeedContext GetFeedContext() => _feedContext;

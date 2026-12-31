@@ -12,7 +12,6 @@
 
 using System.Collections.Generic;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 {
@@ -21,15 +20,14 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
     ///
     /// Java: com.epam.cme.mdp3.control.MdpInstrumentManager
     /// C# note: Java uses Koloboke IntObjMap (primitive-key map, no boxing) for performance.
-    ///          C# uses Dictionary&lt;int, InstrumentController&gt;. Modern .NET JIT avoids
-    ///          boxing for value-type keys in Dictionary, making this performant enough.
+    ///          Feed workers can read subscriptions concurrently with registration.
     /// </summary>
     public class MdpInstrumentManager : IInstrumentManager
     {
         private static readonly ILogger Log =
             LoggerFactory.Create(b => b.AddConsole()).CreateLogger<MdpInstrumentManager>();
 
-        private readonly Dictionary<int, InstrumentController> _instruments = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, InstrumentController> _instruments = new();
         private readonly string _channelId;
         private readonly IList<IChannelListener> _listeners;
 
@@ -47,14 +45,10 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
         public void RegisterSecurity(int securityId, string? secDesc)
         {
-            if (_instruments.TryGetValue(securityId, out InstrumentController? instrumentController))
-            {
-                instrumentController.Enable();
-            }
-            else
-            {
-                _instruments[securityId] = new InstrumentController(_listeners, _channelId, securityId, secDesc);
-            }
+            var controller = _instruments.GetOrAdd(securityId, static (id, args) =>
+                new InstrumentController(args._listeners, args._channelId, id, args.secDesc), (_listeners, _channelId, secDesc));
+            if (secDesc != null) controller.UpdateSecDesc(secDesc);
+            controller.Enable();
         }
 
         public void DiscontinueSecurity(int securityId)

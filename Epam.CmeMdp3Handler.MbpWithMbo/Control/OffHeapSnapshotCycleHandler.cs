@@ -45,29 +45,30 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
 
         public void Reset()
         {
-            foreach (var pair in _data.Values)
+            // Membership can change even if TotNumReports stays the same. Cached arrays
+            // are not active reports and must be reinitialized before the next use.
+            foreach (var (securityId, pair) in _data)
             {
-                ClearArray(pair.Value);
                 pair.Key = 0;
+                _dataCache[securityId] = pair;
             }
+            _data.Clear();
+            _dataSize = 0;
         }
 
         public void Update(long totNumReports, long lastMsgSeqNumProcessed, int securityId, long noChunks, long currentChunk)
         {
-            if (currentChunk > noChunks)
+            if (currentChunk < 1 || currentChunk > noChunks || noChunks > int.MaxValue || totNumReports < 1 || totNumReports > int.MaxValue)
             {
-                Logger.LogError("Current chunk number '{CurrentChunk}' is more than noChunks number '{NoChunks}' for securityId '{SecurityId}'",
+                Logger.LogError("Invalid snapshot dimensions: chunk {CurrentChunk}/{NoChunks} for securityId {SecurityId}",
                     currentChunk, noChunks, securityId);
                 return;
             }
 
             if (_dataSize != totNumReports)
             {
+                Reset();
                 _dataSize = (int)totNumReports;
-                // Move current data to cache, clear active data
-                foreach (var kv in _data)
-                    _dataCache[kv.Key] = kv.Value;
-                _data.Clear();
             }
 
             if (!_data.TryGetValue(securityId, out MutableLongToLongArrayPair? securityIdMetaData))
@@ -78,10 +79,7 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Control
                 }
                 else
                 {
-                    long arrayLength = noChunks > ISnapshotCycleHandler.MaxNoChunkValue
-                        ? noChunks
-                        : ISnapshotCycleHandler.MaxNoChunkValue;
-                    long[] newArray = new long[arrayLength];
+                    long[] newArray = new long[noChunks];
                     ClearArray(newArray);
                     securityIdMetaData = new MutableLongToLongArrayPair(noChunks, newArray);
                 }

@@ -18,8 +18,6 @@ using Epam.CmeMdp3Handler.Core.Cfg;
 using Epam.CmeMdp3Handler.Core.Channel;
 using Epam.CmeMdp3Handler.Core.Channel.Tcp;
 using Epam.CmeMdp3Handler.MbpWithMbo.Control;
-using Epam.CmeMdp3Handler.Sbe.Message;
-using Epam.CmeMdp3Handler.Sbe.Message.Meta;
 using Epam.CmeMdp3Handler.Sbe.Schema;
 using Epam.CmeMdp3Handler.Service;
 using Microsoft.Extensions.Logging;
@@ -195,6 +193,8 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
         {
             StopFeed(FeedType.I, Feed.A);
             StopFeed(FeedType.I, Feed.B);
+            StopFeed(FeedType.N, Feed.A);
+            StopFeed(FeedType.N, Feed.B);
             StopFeed(_mboEnabled ? FeedType.SMBO : FeedType.S, Feed.A);
             StopFeed(_mboEnabled ? FeedType.SMBO : FeedType.S, Feed.B);
             StopFeed(FeedType.H, Feed.A);
@@ -235,26 +235,20 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
                 throw new ArgumentException($"{feed} feed is not supported");
             }
 
-            if (!currentFeed.ContainsKey(feedType))
+            lock (_feedLock)
             {
-                lock (_feedLock)
+                if (GetState() is ChannelState.CLOSING or ChannelState.CLOSED) return;
+                if (!currentFeed.TryGetValue(feedType, out var entry))
                 {
-                    if (!currentFeed.ContainsKey(feedType))
-                    {
-                        ConnectionCfg? cfg = _channelCfg.GetConnectionCfg(feedType, feed);
-                        if (cfg == null) return;
-                        if (!networkInterfaces.TryGetValue(feedType, out MulticastBindingOption ni))
-                            ni = MulticastBindingOption.Default;
-                        var worker = new MdpFeedWorker(cfg, ni, _rcvBufSize);
-                        worker.AddListener(_feedListener);
-                        currentFeed[feedType] = (worker, null);
-                    }
+                    var cfg = _channelCfg.GetConnectionCfg(feedType, feed);
+                    if (cfg == null) return;
+                    if (!networkInterfaces.TryGetValue(feedType, out var ni)) ni = MulticastBindingOption.Default;
+                    var worker = new MdpFeedWorker(cfg, ni, _rcvBufSize);
+                    worker.AddListener(_feedListener);
+                    entry = (worker, null);
                 }
-            }
-
-            var (mdpFeedWorker, thread) = currentFeed[feedType];
-            if (!mdpFeedWorker.IsActive())
-            {
+                var (mdpFeedWorker, thread) = entry;
+                if (mdpFeedWorker.IsActive() || (thread?.IsAlive == true && !mdpFeedWorker.IsShutdown())) return;
                 var newThread = new Thread(mdpFeedWorker.Run) { IsBackground = true };
                 currentFeed[feedType] = (mdpFeedWorker, newThread);
                 newThread.Start();
@@ -265,17 +259,16 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
         {
             try
             {
+                bool idle;
                 lock (_feedLock)
                 {
-                    if (!_feedsA.TryGetValue(FeedType.I, out var fA) || !_feedsB.TryGetValue(FeedType.I, out var fB))
-                        return;
+                    bool activeA = _feedsA.TryGetValue(FeedType.I, out var fA) && fA.worker.IsActiveAndNotShutdown();
+                    bool activeB = _feedsB.TryGetValue(FeedType.I, out var fB) && fB.worker.IsActiveAndNotShutdown();
                     long allowedInactiveEndTime = Interlocked.Read(ref _lastIncrPcktReceived) + _idleWindowInMillis;
-                    if (allowedInactiveEndTime < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&
-                        (fA.worker.IsActiveAndNotShutdown() || fB.worker.IsActiveAndNotShutdown()))
-                    {
-                        _recoveryManager.StartRecovery();
-                    }
+                    idle = allowedInactiveEndTime < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() && (activeA || activeB);
                 }
+                // Recovery takes the controller lock before starting a feed, never the reverse.
+                if (idle) _channelController.RecoverIdleFeed();
             }
             catch (Exception e)
             {
@@ -290,9 +283,9 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
             else if (feed == Feed.B) currentFeed = _feedsB;
             else throw new ArgumentException($"{feed} feed is not supported");
 
-            if (currentFeed.TryGetValue(feedType, out var pair))
+            lock (_feedLock)
             {
-                if (pair.Item1.IsActive())
+                if (currentFeed.TryGetValue(feedType, out var pair) && pair.Item1.IsActive())
                     pair.Item1.Shutdown();
             }
         }
@@ -394,7 +387,6 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
             private const int InstrumentCyclesMax = 2; // do we need an option in configuration for this?
 
             private int _msgCountDown = PrcdMsgCountNull; // volatile int + Interlocked replaces AtomicInteger
-            private readonly SbeString _strValObj = SbeString.Allocate(256);
             private readonly LowLevelMdpChannel _channel;
 
             public InstrumentObserverImpl(LowLevelMdpChannel channel) { _channel = channel; }
@@ -403,10 +395,9 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
             {
                 foreach (IMdpMessage mdpMessage in instrumentPacket)
                 {
-                    MdpMessageType messageType = _channel._mdpMessageTypes.GetMessageType(mdpMessage.GetSchemaId());
-                    SemanticMsgType? semanticMsgType = messageType.GetSemanticMsgType();
-                    if (semanticMsgType == SemanticMsgType.SecurityDefinition)
-                        mdpMessage.SetMessageType(messageType);
+                    var messageType = _channel._mdpMessageTypes.GetMessageType(mdpMessage.GetSchemaId());
+                    if (messageType?.GetSemanticMsgType() != SemanticMsgType.SecurityDefinition) continue;
+                    mdpMessage.SetMessageType(messageType);
                     OnMessage(feedContext, mdpMessage);
                 }
             }
@@ -421,8 +412,9 @@ namespace Epam.CmeMdp3Handler.MbpWithMbo.Channel
                         _channel.GetId(), securityId, subscriptionFlags);
 
                 string? secDesc = null;
-                if (secDefMsg.GetString(MdConstants.SEC_DESC_TAG, _strValObj))
-                    secDesc = _strValObj.GetString();
+                var description = feedContext.GetStrValObj();
+                if (secDefMsg.GetString(MdConstants.SEC_DESC_TAG, description))
+                    secDesc = description.GetString();
 
                 if (MdEventFlags.HasMessage(subscriptionFlags))
                     _channel._instrumentManager.RegisterSecurity(securityId, secDesc);
