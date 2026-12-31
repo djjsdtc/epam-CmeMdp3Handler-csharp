@@ -49,38 +49,48 @@ namespace Epam.CmeMdp3Handler.MktData
             _subscribedToTop = MdEventFlags.HasTop(this.subscriptionFlags);
         }
 
-        public void HandleSnapshotBidEntry(IMdpGroup snptGroup)
+        public void HandleSnapshotBidEntry(IMdpGroup snptGroup) => HandleSnapshotBidEntry(snptGroup, 0);
+
+        public void HandleSnapshotBidEntry(IMdpGroup snptGroup, long sendingTime)
         {
             byte level = (byte)snptGroup.GetInt8(1023);
             if (level > 1 && (!_subscribedToEntireBook || level > _depth)) return;
             ((OrderBookPriceEntry)GetBid(level)).RefreshBookFromMessage(snptGroup);
+            this.lastReceivedTime = sendingTime;
         }
 
-        public void HandleSnapshotOfferEntry(IMdpGroup snptGroup)
+        public void HandleSnapshotOfferEntry(IMdpGroup snptGroup) => HandleSnapshotOfferEntry(snptGroup, 0);
+
+        public void HandleSnapshotOfferEntry(IMdpGroup snptGroup, long sendingTime)
         {
             byte level = (byte)snptGroup.GetInt8(1023);
             if (level > 1 && (!_subscribedToEntireBook || level > _depth)) return;
             ((OrderBookPriceEntry)GetOffer(level)).RefreshBookFromMessage(snptGroup);
+            this.lastReceivedTime = sendingTime;
         }
 
-        public void HandleIncrementBidEntry(IFieldSet incrementEntry)
+        public void HandleIncrementBidEntry(IFieldSet incrementEntry) => HandleIncrementBidEntry(incrementEntry, 0);
+
+        public void HandleIncrementBidEntry(IFieldSet incrementEntry, long sendingTime)
         {
             byte level = (byte)incrementEntry.GetUInt8(1023);
-            if (level > 1 && (!_subscribedToEntireBook || level > _depth)) return;
-            refreshedBook = true;
-            if (level == 1) refreshedTop = true;
             var updateAction = MDUpdateActionExtensions.FromFIX(incrementEntry.GetUInt8(279));
-            HandleIncrementRefresh(_bidLevels, level, updateAction, incrementEntry);
+            if (level > 1 && (!_subscribedToEntireBook || level > _depth) && updateAction != MDUpdateAction.DeleteThru) return;
+            refreshedBook = true;
+            if (level == 1 || updateAction == MDUpdateAction.DeleteThru) refreshedTop = true;
+            HandleIncrementRefresh(_bidLevels, level, updateAction, incrementEntry, sendingTime);
         }
 
-        public void HandleIncrementOfferEntry(IFieldSet incrementEntry)
+        public void HandleIncrementOfferEntry(IFieldSet incrementEntry) => HandleIncrementOfferEntry(incrementEntry, 0);
+
+        public void HandleIncrementOfferEntry(IFieldSet incrementEntry, long sendingTime)
         {
             byte level = (byte)incrementEntry.GetUInt8(1023);
-            if (level > 1 && (!_subscribedToEntireBook || level > _depth)) return;
-            refreshedBook = true;
-            if (level == 1) refreshedTop = true;
             var updateAction = MDUpdateActionExtensions.FromFIX(incrementEntry.GetUInt8(279));
-            HandleIncrementRefresh(_offerLevels, level, updateAction, incrementEntry);
+            if (level > 1 && (!_subscribedToEntireBook || level > _depth) && updateAction != MDUpdateAction.DeleteThru) return;
+            refreshedBook = true;
+            if (level == 1 || updateAction == MDUpdateAction.DeleteThru) refreshedTop = true;
+            HandleIncrementRefresh(_offerLevels, level, updateAction, incrementEntry, sendingTime);
         }
 
         protected override void DeleteEntry(OrderBookPriceEntry[] levelEntries, int level)
@@ -90,18 +100,20 @@ namespace Epam.CmeMdp3Handler.MktData
             levelEntries[_depth - 1].Clear();
         }
 
-        protected override void DeleteFrom(OrderBookPriceEntry[] levelEntries, int n)
+        protected override void DeleteThru(OrderBookPriceEntry[] levelEntries) => DeleteThru(levelEntries, _depth);
+
+        protected override void DeleteThru(OrderBookPriceEntry[] levelEntries, int n)
         {
-            if (n >= _depth) { DeleteThru(levelEntries); return; }
+            n = System.Math.Min(n, _depth);
             for (int i = n; i < _depth; i++)
                 levelEntries[i - n].RefreshFromAnotherEntry(levelEntries[i]);
             for (int i = _depth - n; i < _depth; i++)
                 levelEntries[i].Clear();
         }
 
-        protected override void DeleteThru(OrderBookPriceEntry[] levelEntries)
+        protected override void DeleteFrom(OrderBookPriceEntry[] levelEntries, int level)
         {
-            for (int i = 0; i < _depth; i++)
+            for (int i = level - 1; i < _depth; i++)
                 levelEntries[i].Clear();
         }
 

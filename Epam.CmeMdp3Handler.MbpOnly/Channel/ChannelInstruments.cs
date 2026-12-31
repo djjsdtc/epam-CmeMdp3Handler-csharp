@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Threading;
 using Epam.CmeMdp3Handler.Control;
 using Epam.CmeMdp3Handler.Core.Channel;
@@ -20,7 +20,7 @@ namespace Epam.CmeMdp3Handler.Channel
         private const int InstrumentCyclesMax = 2; // do we need an option in configuration for this?
 
         private readonly ChannelContext _channelContext;
-        private readonly Dictionary<int, InstrumentController> _instruments = new();
+        private readonly ConcurrentDictionary<int, InstrumentController> _instruments = new();
         private int _msgCountDown = PrcdMsgCountNull;
 
         public ChannelInstruments(ChannelContext channelContext)
@@ -62,10 +62,9 @@ namespace Epam.CmeMdp3Handler.Channel
         {
             foreach (var mdpMessage in instrumentPacket)
             {
-                var messageType = _channelContext.GetMdpMessageTypes().GetMessageType(mdpMessage.GetSchemaId())!;
-                var semanticMsgType = messageType.GetSemanticMsgType();
-                if (semanticMsgType == SemanticMsgType.SecurityDefinition)
-                    mdpMessage.SetMessageType(messageType);
+                var messageType = _channelContext.GetMdpMessageTypes().GetMessageType(mdpMessage.GetSchemaId());
+                if (messageType?.GetSemanticMsgType() != SemanticMsgType.SecurityDefinition) continue;
+                mdpMessage.SetMessageType(messageType);
                 OnMessage(feedContext, mdpMessage);
             }
         }

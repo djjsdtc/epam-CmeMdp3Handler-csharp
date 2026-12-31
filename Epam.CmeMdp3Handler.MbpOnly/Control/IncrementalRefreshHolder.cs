@@ -12,6 +12,7 @@ namespace Epam.CmeMdp3Handler.Control
         private SbeGroupType? _sbeGroupType;
         private short _matchEventIndicator;
         private long _incrPcktSeqNum;
+        private long _sendingTime;
 
         public IncrementalRefreshHolder(int incrQueueEntryDefSize)
         {
@@ -19,14 +20,17 @@ namespace Epam.CmeMdp3Handler.Control
         }
 
         public bool Put(IncrementalRefreshQueueEntry queueEntry, long rptSeqNum)
+            => Put(rptSeqNum, queueEntry.GroupEntry, queueEntry.IncrPcktSeqNum, queueEntry.MatchEventIndicator, queueEntry.SendingTime);
+
+        internal bool Put(long rptSeqNum, IMdpGroupEntry incrEntry, long packetSeq, short indicator, long sendingTime)
         {
             if (_rptSeqNumHolder < rptSeqNum)
             {
                 _rptSeqNumHolder = rptSeqNum;
-                var incrEntry = queueEntry.GroupEntry;
                 _entrySize = incrEntry.GetBlockLength();
-                _matchEventIndicator = queueEntry.MatchEventIndicator;
-                _incrPcktSeqNum = queueEntry.IncrPcktSeqNum;
+                _matchEventIndicator = indicator;
+                _incrPcktSeqNum = packetSeq;
+                _sendingTime = sendingTime;
 
                 if (_store.Length < _entrySize)
                     _store = new byte[_entrySize];
@@ -48,6 +52,7 @@ namespace Epam.CmeMdp3Handler.Control
                 var mutableEntry = (IMutableMdpGroupEntry)incrEntry;
                 sbeBuffer.WrapForParse(_store, _entrySize);
                 queueEntry.IncrPcktSeqNum = _incrPcktSeqNum;
+                queueEntry.SendingTime = _sendingTime;
                 queueEntry.MatchEventIndicator = _matchEventIndicator;
                 mutableEntry.Reset(sbeBuffer, _sbeGroupType!, 0, _entrySize);
                 return _entrySize;

@@ -13,7 +13,7 @@ namespace Epam.CmeMdp3Handler.Channel
 {
     public class MdpChannelImpl : IMdpChannel
     {
-        private static readonly ILogger Logger =
+        internal static readonly ILogger Logger =
             LoggerFactory.Create(b => b.AddConsole()).CreateLogger<MdpChannelImpl>();
 
         private const int FeedIdleCheckDelayMs = 100_000; // 100 seconds in ms
@@ -144,22 +144,17 @@ namespace Epam.CmeMdp3Handler.Channel
 
         private void CheckFeedIdleState()
         {
-            lock (this)
+            // Use the same lock order as packet processing when starting snapshot workers.
+            _channelController.Lock();
+            try
             {
                 long allowedInactiveEndTime = _channelController.GetLastIncrPcktReceived() + _idleWindowInMillis;
                 if (allowedInactiveEndTime < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&
+                    _channelController.GetState() is not (ChannelState.CLOSING or ChannelState.CLOSED) &&
                     (_incrementalFeedA?.IsActiveAndNotShutdown() == true || _incrementalFeedB?.IsActiveAndNotShutdown() == true))
-                {
-                    _channelController.Lock();
-                    try
-                    {
-                        if (_channelController.GetState() != ChannelState.CLOSING &&
-                            _channelController.GetState() != ChannelState.CLOSED)
-                            StartSnapshotFeeds();
-                    }
-                    finally { _channelController.Unlock(); }
-                }
+                    StartSnapshotFeeds();
             }
+            finally { _channelController.Unlock(); }
         }
 
         public void RegisterListener(IChannelListener channelListener)
@@ -228,7 +223,13 @@ namespace Epam.CmeMdp3Handler.Channel
                 lock (this)
                     if (_snapshotFeedA == null)
                     {
-                        _snapshotFeedA = new MdpFeedWorker(_channelCfg.GetConnectionCfg(FeedType.S, Feed.A)!, _snapshotFeedAni, _rcvBufSize);
+                        var cfg = _channelCfg.GetConnectionCfg(FeedType.S, Feed.A);
+                        if (cfg == null)
+                        {
+                            Logger.LogWarning("Channel {Channel}: snapshot feed A is not configured", GetId());
+                            return;
+                        }
+                        _snapshotFeedA = new MdpFeedWorker(cfg, _snapshotFeedAni, _rcvBufSize);
                         _snapshotFeedA.AddListener(_mdpFeedListener);
                     }
             if (!_snapshotFeedA.IsActive())
@@ -244,7 +245,13 @@ namespace Epam.CmeMdp3Handler.Channel
                 lock (this)
                     if (_snapshotFeedB == null)
                     {
-                        _snapshotFeedB = new MdpFeedWorker(_channelCfg.GetConnectionCfg(FeedType.S, Feed.B)!, _snapshotFeedBni, _rcvBufSize);
+                        var cfg = _channelCfg.GetConnectionCfg(FeedType.S, Feed.B);
+                        if (cfg == null)
+                        {
+                            Logger.LogWarning("Channel {Channel}: snapshot feed B is not configured", GetId());
+                            return;
+                        }
+                        _snapshotFeedB = new MdpFeedWorker(cfg, _snapshotFeedBni, _rcvBufSize);
                         _snapshotFeedB.AddListener(_mdpFeedListener);
                     }
             if (!_snapshotFeedB.IsActive())
@@ -324,7 +331,6 @@ namespace Epam.CmeMdp3Handler.Channel
         {
             try
             {
-                _channelController.ResetSnapshotCycleCount();
                 if (_snptFeedToUse == Feed.A) StartSnapshotFeedA();
                 else StartSnapshotFeedB();
             }

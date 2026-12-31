@@ -357,19 +357,16 @@ defined on the interface, not the class.
 
 ---
 
-## 31. Sentinel Value Writing (MdpOffHeapBuffer)
+## 31. Empty Slots and Packet Identity (MdpOffHeapBuffer)
 
 **Java** `MDPOffHeapBuffer` writes `Integer.MAX_VALUE` as a sentinel sequence number
 directly into a `NativeBytesStore` using `bytesStore.writeInt(offset, Integer.MAX_VALUE)`.
 
-**C#** `MdpOffHeapBuffer` writes the sentinel via:
-```csharp
-BinaryPrimitives.WriteUInt32LittleEndian(
-    sentinel.AsSpan(SbeConstants.MESSAGE_SEQ_NUM_OFFSET),
-    (uint)UndefinedValue   // int.MaxValue cast to uint
-);
-```
-and wraps the buffer with `MdpPacket.WrapForParse`. The value and byte-order are identical.
+**C#** `MdpOffHeapBuffer` allocates slots on first use and marks a cleared packet
+with length zero. This keeps `int.MaxValue` available as a valid sequence number.
+Lookups compare the full sequence number, so a delayed duplicate cannot retrieve,
+clear or overwrite a newer packet at the same ring index. Replay stops at the first
+missing sequence, and recovery checks the entire buffered tail before returning to `SYNC`.
 
 ---
 

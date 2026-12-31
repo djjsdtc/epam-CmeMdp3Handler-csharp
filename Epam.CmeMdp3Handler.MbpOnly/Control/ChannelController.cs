@@ -1,29 +1,20 @@
-using System.Collections.Generic;
+using System.Collections.Concurrent;
 using Epam.CmeMdp3Handler.Channel;
 using Epam.CmeMdp3Handler.Core.Channel;
 using Epam.CmeMdp3Handler.MktData;
-using Epam.CmeMdp3Handler.MktData.Enums;
 using Epam.CmeMdp3Handler.Sbe.Message;
-using Epam.CmeMdp3Handler.Sbe.Message.Meta;
 using Epam.CmeMdp3Handler.Sbe.Schema;
-using Microsoft.Extensions.Logging;
 using static Epam.CmeMdp3Handler.MktData.MdConstants;
 
 namespace Epam.CmeMdp3Handler.Control
 {
     public class ChannelController
     {
-        private static readonly ILogger Logger =
-            LoggerFactory.Create(b => b.AddConsole()).CreateLogger<ChannelController>();
-
         private readonly ChannelContext _channelContext;
-        private static readonly int PrcdSnptCountNull = (int)SbePrimitiveType.Int32.NullValue;
-        private const int SnapshotCyclesMax = 5;
 
         private readonly MdpMessageTypes _mdpMessageTypes;
         private readonly RequestForQuoteHandler _requestForQuoteHandler;
         private readonly SecurityStatusHandler _securityStatusHandler;
-        private int _snptMsgCountDown = PrcdSnptCountNull;
 
         private ChannelState _state = ChannelState.INITIAL;
         private long _prcdSeqNum = 0;
@@ -34,7 +25,7 @@ namespace Epam.CmeMdp3Handler.Control
         private bool _wasChannelResetInPrcdPacket = false;
 
         private readonly IEventController _eventController = new InMemoryEventController();
-        private readonly HashSet<int> _outOfSyncInstruments = new HashSet<int>();
+        private readonly ConcurrentDictionary<int, byte> _outOfSyncInstruments = new();
 
         private readonly EventCommitFunction _eventCommitFunction;
 
@@ -81,7 +72,7 @@ namespace Epam.CmeMdp3Handler.Control
         }
 
         private void UpdateSecurityFromIncrementalRefresh(MdpFeedContext feedContext, long msgSeqNum,
-            short matchEventIndicator, IMdpGroup incrGroup, InstrumentController? instController, int secId)
+            short matchEventIndicator, IMdpGroup incrGroup, InstrumentController? instController, int secId, long sendingTime)
         {
             if (instController != null)
             {
@@ -89,31 +80,29 @@ namespace Epam.CmeMdp3Handler.Control
                     _eventController.LogSecurity(secId);
                 var entry = feedContext.GetMdpGroupEntryObj();
                 incrGroup.GetEntry(entry);
-                instController.OnIncrementalRefresh(feedContext, msgSeqNum, matchEventIndicator, entry);
+                instController.OnIncrementalRefresh(feedContext, msgSeqNum, matchEventIndicator, entry, sendingTime);
             }
         }
 
         private void HandleMarketDataIncrementalRefresh(MdpFeedContext feedContext, IMdpMessage mdpMessage,
-            long msgSeqNum, short matchEventIndicator)
+            long msgSeqNum, short matchEventIndicator, long sendingTime)
         {
+            // Template 4 resets the channel. A 'J' in an MBP group is scoped to its SecurityID.
+            if (mdpMessage.GetSchemaId() == 4)
+            {
+                HandleChannelReset(mdpMessage);
+                return;
+            }
             var incrGroup = feedContext.GetMdpGroupObj();
             InstrumentController? instController = null;
-            mdpMessage.GetGroup(NoMdEntries, incrGroup);
+            if (!mdpMessage.GetGroup(NoMdEntries, incrGroup) || !incrGroup.HasField(RptSeqNum)) return;
             while (incrGroup.HasNext())
             {
                 incrGroup.Next();
-                var mdEntryType = MDEntryTypeExtensions.FromFIX(incrGroup.GetChar(IncrRfrshMdEntryType));
-                if (mdEntryType == MDEntryType.EmptyBook)
-                {
-                    HandleChannelReset(mdpMessage);
-                }
-                else
-                {
-                    int secId = incrGroup.GetInt32(SecurityId);
-                    if (instController == null || instController.GetSecurityId() != secId)
-                        instController = _channelContext.FindInstrumentController(secId, null);
-                    UpdateSecurityFromIncrementalRefresh(feedContext, msgSeqNum, matchEventIndicator, incrGroup, instController, secId);
-                }
+                int secId = incrGroup.GetInt32(SecurityId);
+                if (instController == null || instController.GetSecurityId() != secId)
+                    instController = _channelContext.FindInstrumentController(secId, null);
+                UpdateSecurityFromIncrementalRefresh(feedContext, msgSeqNum, matchEventIndicator, incrGroup, instController, secId, sendingTime);
             }
         }
 
@@ -131,6 +120,7 @@ namespace Epam.CmeMdp3Handler.Control
 
         private void HandleIncrementalMessages(MdpFeedContext feedContext, long msgSeqNum, MdpPacket mdpPacket)
         {
+            var sendingTime = mdpPacket.GetSendingTime() / 1000000;
             foreach (var mdpMessage in mdpPacket)
             {
                 var messageType = _mdpMessageTypes.GetMessageType(mdpMessage.GetSchemaId())!;
@@ -139,7 +129,7 @@ namespace Epam.CmeMdp3Handler.Control
                 if (messageType.GetSemanticMsgType() == SemanticMsgType.MarketDataIncrementalRefresh)
                 {
                     short matchEventIndicator = mdpMessage.GetUInt8(SbeConstants.MATCHEVENTINDICATOR_TAG);
-                    HandleMarketDataIncrementalRefresh(feedContext, mdpMessage, msgSeqNum, matchEventIndicator);
+                    HandleMarketDataIncrementalRefresh(feedContext, mdpMessage, msgSeqNum, matchEventIndicator, sendingTime);
                     if (_channelContext.HasMdListeners() && MatchEventIndicator.HasEndOfEvent(matchEventIndicator))
                         _eventController.Commit(_eventCommitFunction);
                 }
@@ -166,64 +156,56 @@ namespace Epam.CmeMdp3Handler.Control
                 _prcdSeqNum = msgSeqNum;
         }
 
-        private void StopSnapshotListening(MdpFeedContext feedContext)
+        private void StopSnapshotListening()
         {
             _channelContext.StopSnapshotFeeds();
-            if (_state != ChannelState.SYNC)
+            if (_state == ChannelState.INITIAL)
             {
-                _prcdSeqNum = _lastMsgSeqNumPrcd369;
-                if (_channelContext.HasMdListeners()) _eventController.Reset();
-                if (_state == ChannelState.INITIAL) SwitchState(_state, ChannelState.SYNC);
+                _prcdSeqNum = System.Math.Max(_prcdSeqNum, _lastMsgSeqNumPrcd369);
+                SwitchState(ChannelState.SYNC);
             }
         }
 
-        private void HandleSnapshotMessageInternal(MdpFeedContext feedContext, long snptPktSeqNum, IMdpMessage mdpMessage)
+        private void HandleSnapshotMessageInternal(MdpFeedContext feedContext, long snptPktSeqNum, IMdpMessage mdpMessage, long sendingTime)
         {
-            long lastMsgSeqNumProcessed = mdpMessage.GetUInt32(LastMsgSeqNumProcessed);
-            HandleSnapshotMessage(feedContext, mdpMessage);
-            if (_snptMsgCountDown == PrcdSnptCountNull)
-            {
-                int totalNumReports = (int)mdpMessage.GetUInt32(911) * SnapshotCyclesMax;
-                _snptMsgCountDown = totalNumReports;
-            }
-            _snptMsgCountDown--;
-            _lastMsgSeqNumPrcd369 = lastMsgSeqNumProcessed;
-            if (snptPktSeqNum == 1 && CanStopSnapshotListening(_snptMsgCountDown))
-            {
-                StopSnapshotListening(feedContext);
-            }
+            if (!mdpMessage.HasField(RptSeqNum) || !mdpMessage.HasField(LastMsgSeqNumProcessed)) return;
+            bool recovering = HasOutOfSyncInstruments();
+            HandleSnapshotMessage(feedContext, mdpMessage, sendingTime);
+            _lastMsgSeqNumPrcd369 = mdpMessage.GetUInt32(LastMsgSeqNumProcessed);
+            // The last instrument can unsubscribe before the next cycle starts.
+            if ((recovering || snptPktSeqNum == 1) && !HasOutOfSyncInstruments()) StopSnapshotListening();
         }
 
         public void HandleSnapshotPacket(MdpFeedContext feedContext, MdpPacket mdpPacket)
         {
             lock (_lock)
             {
+                var sendingTime = mdpPacket.GetSendingTime() / 1000000;
                 foreach (var mdpMessage in mdpPacket)
                 {
                     var messageType = _mdpMessageTypes.GetMessageType(mdpMessage.GetSchemaId())!;
                     if (messageType.GetSemanticMsgType() == SemanticMsgType.MarketDataSnapshotFullRefresh)
                     {
                         mdpMessage.SetMessageType(messageType);
-                        HandleSnapshotMessageInternal(feedContext, mdpPacket.GetMsgSeqNum(), mdpMessage);
+                        HandleSnapshotMessageInternal(feedContext, mdpPacket.GetMsgSeqNum(), mdpMessage, sendingTime);
                     }
                 }
             }
         }
 
-        private void HandleSnapshotMessage(MdpFeedContext feedContext, IMdpMessage mdpMessage)
+        private void HandleSnapshotMessage(MdpFeedContext feedContext, IMdpMessage mdpMessage, long sendingTime)
         {
             int secId = mdpMessage.GetInt32(48);
             var instController = _channelContext.FindInstrumentController(secId, null);
-            instController?.OnSnapshotFullRefresh(feedContext, mdpMessage);
+            instController?.OnSnapshotFullRefresh(feedContext, mdpMessage, sendingTime);
         }
 
-        public void AddOutOfSyncInstrument(int instrumentId) => _outOfSyncInstruments.Add(instrumentId);
-        public bool RemoveOutOfSyncInstrument(int instrumentId) => _outOfSyncInstruments.Remove(instrumentId);
-        public bool HasOutOfSyncInstruments() => _outOfSyncInstruments.Count > 0;
+        public void AddOutOfSyncInstrument(int instrumentId) => _outOfSyncInstruments.TryAdd(instrumentId, 0);
+        public bool RemoveOutOfSyncInstrument(int instrumentId) => _outOfSyncInstruments.TryRemove(instrumentId, out _);
+        public bool HasOutOfSyncInstruments() => !_outOfSyncInstruments.IsEmpty;
 
-        private bool CanStopSnapshotListening(int msgLeft) => !HasOutOfSyncInstruments() || msgLeft <= 0;
-
-        public void ResetSnapshotCycleCount() => _snptMsgCountDown = PrcdSnptCountNull;
+        [System.Obsolete("Snapshot recovery now continues until all instruments are synchronized.")]
+        public void ResetSnapshotCycleCount() { }
 
         public long GetLastIncrPcktReceived() => _lastIncrPcktReceived;
 

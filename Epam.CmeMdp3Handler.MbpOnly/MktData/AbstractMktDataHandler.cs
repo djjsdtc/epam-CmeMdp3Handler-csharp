@@ -7,6 +7,7 @@ namespace Epam.CmeMdp3Handler.MktData
         protected ChannelContext channelContext;
         protected int securityId;
         protected int subscriptionFlags;
+        protected long lastReceivedTime;
         private readonly object _lock = new object();
 
         protected AbstractMktDataHandler(ChannelContext channelContext, int securityId, int subscriptionFlags)
@@ -22,6 +23,7 @@ namespace Epam.CmeMdp3Handler.MktData
         public void Unlock() => System.Threading.Monitor.Exit(_lock);
 
         public int GetSecurityId() => securityId;
+        public long GetLastReceivedTime() => lastReceivedTime;
         public int GetSubscriptionFlags() => subscriptionFlags;
 
         public virtual void SetSubscriptionFlags(int subscriptionFlags)

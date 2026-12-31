@@ -1,5 +1,3 @@
-using System;
-
 namespace Epam.CmeMdp3Handler.MktData.Enums
 {
     public enum MDEntryType
@@ -20,7 +18,11 @@ namespace Epam.CmeMdp3Handler.MktData.Enums
         SessionLowOffer,
         FixingPrice,
         ElectronicVolume,
-        ThresholdLimitsandPriceBandVariation
+        ThresholdLimitsandPriceBandVariation,
+        Vwap,
+        MarketBestOffer,
+        MarketBestBid,
+        Unknown
     }
 
     public static class MDEntryTypeExtensions
@@ -34,6 +36,9 @@ namespace Epam.CmeMdp3Handler.MktData.Enums
             '6' => MDEntryType.SettlementPrice,
             '7' => MDEntryType.TradingSessionHighPrice,
             '8' => MDEntryType.TradingSessionLowPrice,
+            '9' => MDEntryType.Vwap,
+            'w' => MDEntryType.MarketBestOffer,
+            'x' => MDEntryType.MarketBestBid,
             'B' => MDEntryType.TradeVolume,
             'C' => MDEntryType.OpenInterest,
             'E' => MDEntryType.ImpliedBid,
@@ -44,7 +49,7 @@ namespace Epam.CmeMdp3Handler.MktData.Enums
             'W' => MDEntryType.FixingPrice,
             'e' => MDEntryType.ElectronicVolume,
             'g' => MDEntryType.ThresholdLimitsandPriceBandVariation,
-            _   => throw new ArgumentException($"Unknown MDEntryType FIX value: {fixValue}")
+            _   => MDEntryType.Unknown
         };
     }
 }

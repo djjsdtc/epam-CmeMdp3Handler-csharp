@@ -18,15 +18,27 @@ namespace Epam.CmeMdp3Handler.MktData
 
         public bool IsRefreshedTop() => refreshedTop;
         public void LogRefreshedTop() => refreshedTop = true;
-        public void ResetTransaction() => refreshedTop = false;
+        public void ResetTransaction() => refreshedTop = refreshedBook = false;
+
+        internal void ResetBook(long sendingTime)
+        {
+            Clear();
+            lastReceivedTime = sendingTime;
+            refreshedTop = refreshedBook = true;
+        }
 
         protected abstract void ModifyEntry(T[] levelEntries, int level, IFieldSet fieldSet);
         protected abstract void DeleteEntry(T[] levelEntries, int level);
-        protected abstract void DeleteFrom(T[] levelEntries, int n);
+        protected abstract void DeleteFrom(T[] levelEntries, int level);
+        // Retain the original extension point for third-party book implementations.
         protected abstract void DeleteThru(T[] levelEntries);
+        protected virtual void DeleteThru(T[] levelEntries, int level) => DeleteThru(levelEntries);
         protected abstract void InsertEntry(T[] levelEntries, int level, IFieldSet fieldSet);
 
         protected void HandleIncrementRefresh(T[] levelEntries, int level, MDUpdateAction updateAction, IFieldSet incrementEntry)
+            => HandleIncrementRefresh(levelEntries, level, updateAction, incrementEntry, 0);
+
+        protected void HandleIncrementRefresh(T[] levelEntries, int level, MDUpdateAction updateAction, IFieldSet incrementEntry, long sendingTime)
         {
             switch (updateAction)
             {
@@ -44,11 +56,12 @@ namespace Epam.CmeMdp3Handler.MktData
                     DeleteFrom(levelEntries, level);
                     break;
                 case MDUpdateAction.DeleteThru:
-                    DeleteThru(levelEntries);
+                    DeleteThru(levelEntries, level);
                     break;
                 default:
                     throw new System.InvalidOperationException($"Unexpected MDUpdateAction: {updateAction}");
             }
+            this.lastReceivedTime = sendingTime;
         }
     }
 }
