@@ -21,11 +21,11 @@ namespace Epam.CmeMdp3Handler.Control
         private readonly ChannelContext _channelContext;
         private InstrumentState _state = InstrumentState.INITIAL;
         private long _processedRptSeqNum = 0;
-        private readonly InstrumentMdHandler _mdHandler;
-        private int _gapThreshold = DefGapThreshold;
+        private InstrumentMdHandler _mdHandler;
+        private readonly int _gapThreshold;
+        private bool _pendingFullRefresh;
         private readonly IncrementalRefreshQueue _incrRefreshQueue;
-        private readonly IMdpGroupEntry _incrGroupEntry = SbeGroupEntry.Instance();
-        private readonly IncrementalRefreshQueueEntry _incrQueueEntry;
+        private readonly IncrementalRefreshQueueEntry _incrQueueEntry = new(SbeGroupEntry.Instance());
 
         public InstrumentController(ChannelContext channelContext, int securityId, string? secDesc,
             int subscriptionFlags, byte maxDepth, int gapThreshold)
@@ -37,13 +37,6 @@ namespace Epam.CmeMdp3Handler.Control
             _mdHandler = new InstrumentMdHandler(channelContext, securityId, subscriptionFlags, maxDepth);
             _incrRefreshQueue = new IncrementalRefreshQueue(channelContext.GetIncrQueueSize(),
                 channelContext.GetQueueSlotInitBufferSize());
-            _incrQueueEntry = new IncrementalRefreshQueueEntry(_incrGroupEntry);
-            Init(subscriptionFlags);
-        }
-
-        private void Init(int subscriptionFlags)
-        {
-            _mdHandler.SetSubscriptionFlags(subscriptionFlags);
             _channelContext.SubscribeToSnapshotsForInstrument(_securityId);
             _channelContext.NotifyInstrumentStateListeners(_securityId, _secDesc, InstrumentState.NEW, InstrumentState.INITIAL);
         }
@@ -59,6 +52,8 @@ namespace Epam.CmeMdp3Handler.Control
             SwitchState(_state, InstrumentState.DISCONTINUED);
             _mdHandler.SetSubscriptionFlags(MdEventFlags.NOTHING);
             _processedRptSeqNum = 0;
+            _pendingFullRefresh = false;
+            _incrRefreshQueue.Clear();
             _mdHandler.Reset();
         }
 
@@ -75,6 +70,7 @@ namespace Epam.CmeMdp3Handler.Control
 
         public void OnChannelReset()
         {
+            _pendingFullRefresh = false;
             _processedRptSeqNum = 0;
             _incrRefreshQueue.Clear();
             if (_state != InstrumentState.DISCONTINUED)
@@ -82,48 +78,29 @@ namespace Epam.CmeMdp3Handler.Control
             _mdHandler.Reset();
         }
 
-        private void HandleSnapshotFullRefreshEntries(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg)
+        private void ReplayContiguousEntries()
         {
-            _channelContext.NotifySnapshotFullRefreshListeners(_secDesc, fullRefreshMsg);
-            _mdHandler.HandleSnapshotFullRefreshEntries(feedContext, fullRefreshMsg);
-        }
-
-        private bool HandleSecurityRefreshInQueue(IncrementalRefreshQueueEntry incrQueueEntry)
-        {
-            long rptSeqNum = incrQueueEntry.GroupEntry.GetUInt32(RptSeqNum);
-            long expectedRptSeqNum = _processedRptSeqNum + 1;
-            short matchEventIndicator = incrQueueEntry.MatchEventIndicator;
-            var incrGroupEntry = incrQueueEntry.GroupEntry;
-
-            if (rptSeqNum == expectedRptSeqNum)
+            // A late packet can close one gap while another is still outstanding.
+            // Keep the valid prefix and the snapshot subscription until fully caught up.
+            while (_processedRptSeqNum < _incrRefreshQueue.GetLastRptSeqNum())
             {
-                _processedRptSeqNum = rptSeqNum;
-                _channelContext.NotifyIncrementalRefreshListeners(matchEventIndicator, _securityId, _secDesc,
-                    incrQueueEntry.IncrPcktSeqNum, incrGroupEntry);
-                _mdHandler.HandleIncrementalRefreshEntry(incrQueueEntry.GroupEntry);
-            }
-            else if (rptSeqNum > (expectedRptSeqNum + _gapThreshold))
-            {
-                SwitchState(InstrumentState.SYNC, InstrumentState.OUTOFSYNC);
-                return false;
-            }
-            return true;
-        }
-
-        private void HandleIncrementalQueue(MdpFeedContext feedContext, long prcdSeqNum)
-        {
-            var queue = _incrRefreshQueue;
-            for (long i = prcdSeqNum + 1; i <= queue.GetLastRptSeqNum(); i++)
-            {
-                if (queue.Poll(i, _incrQueueEntry) > 0)
+                if (_incrRefreshQueue.Poll(_processedRptSeqNum + 1, _incrQueueEntry) == 0)
                 {
-                    if (!HandleSecurityRefreshInQueue(_incrQueueEntry))
-                        return;
-                }
-                else
-                {
+                    if (_state == InstrumentState.INITIAL || (_pendingFullRefresh && _state == InstrumentState.SYNC))
+                        SwitchState(_state, InstrumentState.OUTOFSYNC);
                     return;
                 }
+                HandleIncrementalRefreshEntry(_incrQueueEntry.IncrPcktSeqNum, _incrQueueEntry.SendingTime,
+                    _incrQueueEntry.MatchEventIndicator, _incrQueueEntry.GroupEntry);
+                _processedRptSeqNum++;
+            }
+
+            if (_state != InstrumentState.SYNC)
+                SwitchState(_state, InstrumentState.SYNC);
+            if (_pendingFullRefresh)
+            {
+                _pendingFullRefresh = false;
+                _mdHandler.PublishFullRefresh();
             }
         }
 
@@ -137,114 +114,59 @@ namespace Epam.CmeMdp3Handler.Control
             _channelContext.NotifyInstrumentStateListeners(_securityId, _secDesc, prevState, newState);
         }
 
-        private void HandleIncrementalRefreshEntry(long msgSeqNum, short matchEventIndicator, IFieldSet incrRefreshEntry)
+        private void HandleIncrementalRefreshEntry(long msgSeqNum, long sendingTime, short matchEventIndicator, IFieldSet incrRefreshEntry)
         {
             _channelContext.NotifyIncrementalRefreshListeners(matchEventIndicator, _securityId, _secDesc, msgSeqNum, incrRefreshEntry);
-            _mdHandler.HandleIncrementalRefreshEntry(incrRefreshEntry);
+            _mdHandler.HandleIncrementalRefreshEntry(sendingTime, incrRefreshEntry);
         }
 
-        private void PushIncrementalRefreshEntryInQueue(long msgSeqNum, short matchEventIndicator,
-            long rptSeqNum, IMdpGroupEntry incrRefreshEntry)
+        internal void CommitEvent()
         {
-            _incrQueueEntry.IncrPcktSeqNum = msgSeqNum;
-            _incrQueueEntry.MatchEventIndicator = matchEventIndicator;
-            _incrQueueEntry.GroupEntry = incrRefreshEntry;
-            _incrRefreshQueue.Push(rptSeqNum, _incrQueueEntry);
+            if (_state == InstrumentState.SYNC && _processedRptSeqNum >= _incrRefreshQueue.GetLastRptSeqNum())
+                _mdHandler.CommitEvent();
         }
-
-        internal void CommitEvent() => _mdHandler.CommitEvent();
 
         public int GetSecurityId() => _securityId;
 
-        internal void OnSnapshotFullRefresh(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg)
+        internal void OnSnapshotFullRefresh(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg, long sendingTime)
         {
-            if (fullRefreshMsg.HasField(RptSeqNum))
-            {
-                var currentState = _state;
-                long snptSeqNum = fullRefreshMsg.GetUInt32(RptSeqNum);
+            if (_state == InstrumentState.DISCONTINUED || !fullRefreshMsg.HasField(RptSeqNum)) return;
+            long snapshotSeq = fullRefreshMsg.GetUInt32(RptSeqNum);
+            if (_state != InstrumentState.INITIAL && snapshotSeq <= _processedRptSeqNum) return;
 
-                if (currentState == InstrumentState.INITIAL)
-                {
-                    _processedRptSeqNum = snptSeqNum;
-                    SwitchState(currentState, InstrumentState.SYNC);
-                    HandleSnapshotFullRefreshEntries(feedContext, fullRefreshMsg);
-                    HandleIncrementalQueue(feedContext, snptSeqNum);
-                }
-                else if (currentState == InstrumentState.OUTOFSYNC)
-                {
-                    if (snptSeqNum > _processedRptSeqNum)
-                    {
-                        _processedRptSeqNum = snptSeqNum;
-                        _mdHandler.Reset();
-                        SwitchState(currentState, InstrumentState.SYNC);
-                        HandleSnapshotFullRefreshEntries(feedContext, fullRefreshMsg);
-                        HandleIncrementalQueue(feedContext, snptSeqNum);
-                    }
-                }
-                else if (currentState == InstrumentState.SYNC && snptSeqNum > _processedRptSeqNum)
-                {
-                    _processedRptSeqNum = snptSeqNum;
-                    _mdHandler.Reset();
-                    HandleSnapshotFullRefreshEntries(feedContext, fullRefreshMsg);
-                    HandleIncrementalQueue(feedContext, snptSeqNum);
-                }
-            }
+            _channelContext.NotifySnapshotFullRefreshListeners(_secDesc, fullRefreshMsg);
+            // Decode into a separate book so a failed snapshot cannot destroy the valid prefix.
+            var replacement = new InstrumentMdHandler(_channelContext, _securityId, GetSubscriptionFlags(), _mdHandler.GetMaxDepth());
+            replacement.ApplySnapshot(feedContext, fullRefreshMsg, sendingTime);
+            _mdHandler = replacement;
+            _processedRptSeqNum = snapshotSeq;
+            _pendingFullRefresh = true;
+            ReplayContiguousEntries();
         }
 
         internal void OnIncrementalRefresh(MdpFeedContext feedContext, long msgSeqNum,
-            short matchEventIndicator, IMdpGroupEntry incrRefreshEntry)
+            short matchEventIndicator, IMdpGroupEntry incrRefreshEntry, long sendingTime)
         {
-            var currentState = _state;
-            if (incrRefreshEntry.HasField(RptSeqNum))
+            if (_state == InstrumentState.DISCONTINUED || !incrRefreshEntry.HasField(RptSeqNum)) return;
+            long rptSeqNum = incrRefreshEntry.GetUInt32(RptSeqNum);
+            long expected = _processedRptSeqNum + 1;
+            if (rptSeqNum < expected) return; // Duplicate from the other feed or covered by a snapshot.
+            if (rptSeqNum == expected)
             {
-                long rptSeqNum = incrRefreshEntry.GetUInt32(RptSeqNum);
-                long expectedRptSeqNum = _processedRptSeqNum + 1;
+                HandleIncrementalRefreshEntry(msgSeqNum, sendingTime, matchEventIndicator, incrRefreshEntry);
+                _processedRptSeqNum = rptSeqNum;
+                ReplayContiguousEntries();
+                return;
+            }
 
-                if (currentState == InstrumentState.SYNC)
-                {
-                    if (rptSeqNum == expectedRptSeqNum)
-                    {
-                        _processedRptSeqNum = rptSeqNum;
-                        HandleIncrementalRefreshEntry(msgSeqNum, matchEventIndicator, incrRefreshEntry);
-                        HandleIncrementalQueue(feedContext, rptSeqNum);
-                    }
-                    else if (rptSeqNum > expectedRptSeqNum)
-                    {
-                        PushIncrementalRefreshEntryInQueue(msgSeqNum, matchEventIndicator, rptSeqNum, incrRefreshEntry);
-                        if (rptSeqNum > (expectedRptSeqNum + _gapThreshold))
-                        {
-                            _mdHandler.Reset();
-                            SwitchState(InstrumentState.SYNC, InstrumentState.OUTOFSYNC);
-                        }
-                    }
-                }
-                else if (currentState == InstrumentState.OUTOFSYNC)
-                {
-                    if (rptSeqNum == expectedRptSeqNum)
-                    {
-                        _processedRptSeqNum = rptSeqNum;
-                        SwitchState(currentState, InstrumentState.SYNC);
-                        HandleIncrementalRefreshEntry(msgSeqNum, matchEventIndicator, incrRefreshEntry);
-                        HandleIncrementalQueue(feedContext, rptSeqNum);
-                    }
-                    else if (rptSeqNum > expectedRptSeqNum)
-                    {
-                        PushIncrementalRefreshEntryInQueue(msgSeqNum, matchEventIndicator, rptSeqNum, incrRefreshEntry);
-                    }
-                }
-                else if (currentState == InstrumentState.INITIAL)
-                {
-                    if (_processedRptSeqNum == 0 && rptSeqNum == 1)
-                    {
-                        _processedRptSeqNum = rptSeqNum;
-                        SwitchState(currentState, InstrumentState.SYNC);
-                        HandleIncrementalRefreshEntry(msgSeqNum, matchEventIndicator, incrRefreshEntry);
-                    }
-                    else
-                    {
-                        PushIncrementalRefreshEntryInQueue(msgSeqNum, matchEventIndicator, rptSeqNum, incrRefreshEntry);
-                    }
-                }
+            // Copy the feed's reusable entry into the ring; never rebind it during replay.
+            _incrRefreshQueue.Push(rptSeqNum, incrRefreshEntry, msgSeqNum, matchEventIndicator, sendingTime);
+            if (_state == InstrumentState.SYNC && rptSeqNum - expected > _gapThreshold)
+            {
+                Logger.LogWarning(
+                    "MDP gap: channel={Channel} feed={Feed} security={SecurityId} symbol={Symbol} packet={Packet} expectedRptSeq={Expected} receivedRptSeq={Received}",
+                    _channelContext.GetChannel().GetId(), feedContext.Feed, _securityId, _secDesc, msgSeqNum, expected, rptSeqNum);
+                SwitchState(_state, InstrumentState.OUTOFSYNC);
             }
         }
     }

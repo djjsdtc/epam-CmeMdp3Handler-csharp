@@ -41,7 +41,6 @@ namespace Epam.CmeMdp3Handler.Control
                     _impliedBookHandler = new ImpliedBookHandler(_channelContext, _securityId, subscriptionFlags);
                 else
                 {
-                    _impliedBookHandler.Clear();
                     _impliedBookHandler.SetSubscriptionFlags(subscriptionFlags);
                 }
                 _enabled = true;
@@ -57,7 +56,6 @@ namespace Epam.CmeMdp3Handler.Control
                     _multipleDepthBookHandler = new MultipleDepthBookHandler(_channelContext, _securityId, subscriptionFlags, _maxDepth);
                 else
                 {
-                    _multipleDepthBookHandler.Clear();
                     _multipleDepthBookHandler.SetSubscriptionFlags(subscriptionFlags);
                 }
                 _enabled = true;
@@ -108,35 +106,45 @@ namespace Epam.CmeMdp3Handler.Control
 
         public void RemoveSubscriptionFlag(int subscriptionFlags)
         {
-            _subscriptionFlags ^= subscriptionFlags;
+            _subscriptionFlags &= ~subscriptionFlags;
             SetSubscriptionFlags(_subscriptionFlags);
         }
 
         public void Reset()
         {
-            _impliedBookHandler?.Clear();
-            _multipleDepthBookHandler?.Clear();
-            _tradeHandler?.Clear();
-            _multipleDepthBookHandler?.Clear();
+            ClearBooks();
         }
 
         public void HandleSnapshotFullRefreshEntries(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg)
+            => HandleSnapshotFullRefreshEntries(feedContext, fullRefreshMsg, 0);
+
+        public void HandleSnapshotFullRefreshEntries(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg, long sendingTime)
+        {
+            ApplySnapshot(feedContext, fullRefreshMsg, sendingTime);
+            PublishFullRefresh();
+        }
+
+        internal void ApplySnapshot(MdpFeedContext feedContext, IMdpMessage fullRefreshMsg, long sendingTime)
         {
             if (!_enabled) return;
 
             var mdpGroupObj = feedContext.GetMdpGroupObj();
-            fullRefreshMsg.GetGroup(268, mdpGroupObj);
+            if (!fullRefreshMsg.GetGroup(268, mdpGroupObj))
+                throw new System.InvalidOperationException("Missing NoMDEntries in MBP snapshot");
+            _multipleDepthBookHandler?.ResetBook(sendingTime);
+            _impliedBookHandler?.ResetBook(sendingTime);
             while (mdpGroupObj.HasNext())
             {
                 mdpGroupObj.Next();
-                var mdEntryType = MDEntryTypeExtensions.FromFIX(mdpGroupObj.GetChar(269));
+                char entryType = mdpGroupObj.GetChar(269);
+                var mdEntryType = MDEntryTypeExtensions.FromFIX(entryType);
                 switch (mdEntryType)
                 {
                     case MDEntryType.Bid:
-                        _multipleDepthBookHandler?.HandleSnapshotBidEntry(mdpGroupObj);
+                        _multipleDepthBookHandler?.HandleSnapshotBidEntry(mdpGroupObj, sendingTime);
                         break;
                     case MDEntryType.Offer:
-                        _multipleDepthBookHandler?.HandleSnapshotOfferEntry(mdpGroupObj);
+                        _multipleDepthBookHandler?.HandleSnapshotOfferEntry(mdpGroupObj, sendingTime);
                         break;
                     case MDEntryType.Trade:
                         // Only last trade price, should not process as trade.
@@ -161,10 +169,10 @@ namespace Epam.CmeMdp3Handler.Control
                         _statisticsHandler?.UpdateOpenInterest(mdpGroupObj);
                         break;
                     case MDEntryType.ImpliedBid:
-                        _impliedBookHandler?.HandleSnapshotBidEntry(mdpGroupObj);
+                        _impliedBookHandler?.HandleSnapshotBidEntry(mdpGroupObj, sendingTime);
                         break;
                     case MDEntryType.ImpliedOffer:
-                        _impliedBookHandler?.HandleSnapshotOfferEntry(mdpGroupObj);
+                        _impliedBookHandler?.HandleSnapshotOfferEntry(mdpGroupObj, sendingTime);
                         break;
                     case MDEntryType.SessionHighBid:
                         _statisticsHandler?.UpdateSessionHighBid(mdpGroupObj);
@@ -179,35 +187,53 @@ namespace Epam.CmeMdp3Handler.Control
                         _tradeHandler?.UpdateElectronicVolume(mdpGroupObj);
                         break;
                     case MDEntryType.ThresholdLimitsandPriceBandVariation:
-                        _statisticsHandler?.UpdateThresholdLimitsAndPriceBandVariation(mdpGroupObj);
+                        _statisticsHandler?.UpdateThresholdLimitsAndPriceBandVariation(fullRefreshMsg);
+                        break;
+                    case MDEntryType.EmptyBook:
+                    case MDEntryType.Vwap:
+                    case MDEntryType.MarketBestBid:
+                    case MDEntryType.MarketBestOffer:
                         break;
                     default:
-                        throw new System.InvalidOperationException($"Unexpected MDEntryType in snapshot: {mdEntryType}");
+                        _channelContext.WarnUnknownEntryType("snapshot", entryType, _securityId, fullRefreshMsg.GetUInt32(83));
+                        break;
                 }
             }
+        }
 
+        internal void PublishFullRefresh()
+        {
+            // The full refresh already includes any replayed book changes.
             if (_multipleDepthBookHandler != null)
+            {
+                _multipleDepthBookHandler.ResetTransaction();
                 _channelContext.NotifyBookFullRefresh(_multipleDepthBookHandler);
+            }
             if (_impliedBookHandler != null)
+            {
+                _impliedBookHandler.ResetTransaction();
                 _channelContext.NotifyImpliedBookFullRefresh(_impliedBookHandler);
-            if (_statisticsHandler != null && _statisticsHandler.IsRefreshed())
-                _channelContext.NotifySecurityStatistics(_statisticsHandler);
-            if (_tradeHandler != null && _tradeHandler.IsRefreshed())
-                _channelContext.NotifyTradeSummary(_tradeHandler);
+            }
+            _statisticsHandler?.CommitEvent();
+            _tradeHandler?.CommitEvent();
         }
 
         public void HandleIncrementalRefreshEntry(IFieldSet incrementEntry)
+            => HandleIncrementalRefreshEntry(0, incrementEntry);
+
+        public void HandleIncrementalRefreshEntry(long sendingTime, IFieldSet incrementEntry)
         {
             if (!_enabled) return;
 
-            var mdEntryType = MDEntryTypeExtensions.FromFIX(incrementEntry.GetChar(269));
+            char entryType = incrementEntry.GetChar(269);
+            var mdEntryType = MDEntryTypeExtensions.FromFIX(entryType);
             switch (mdEntryType)
             {
                 case MDEntryType.Bid:
-                    _multipleDepthBookHandler?.HandleIncrementBidEntry(incrementEntry);
+                    _multipleDepthBookHandler?.HandleIncrementBidEntry(incrementEntry, sendingTime);
                     break;
                 case MDEntryType.Offer:
-                    _multipleDepthBookHandler?.HandleIncrementOfferEntry(incrementEntry);
+                    _multipleDepthBookHandler?.HandleIncrementOfferEntry(incrementEntry, sendingTime);
                     break;
                 case MDEntryType.Trade:
                     _tradeHandler?.UpdateTradeSummary(incrementEntry, false);
@@ -231,13 +257,19 @@ namespace Epam.CmeMdp3Handler.Control
                     _statisticsHandler?.UpdateOpenInterest(incrementEntry);
                     break;
                 case MDEntryType.ImpliedBid:
-                    _impliedBookHandler?.HandleIncrementBidEntry(incrementEntry);
+                    _impliedBookHandler?.HandleIncrementBidEntry(incrementEntry, sendingTime);
                     break;
                 case MDEntryType.ImpliedOffer:
-                    _impliedBookHandler?.HandleIncrementOfferEntry(incrementEntry);
+                    _impliedBookHandler?.HandleIncrementOfferEntry(incrementEntry, sendingTime);
                     break;
                 case MDEntryType.EmptyBook:
-                    ClearBooks();
+                    _multipleDepthBookHandler?.ResetBook(sendingTime);
+                    _impliedBookHandler?.ResetBook(sendingTime);
+                    break;
+                case MDEntryType.Vwap:
+                case MDEntryType.MarketBestBid:
+                case MDEntryType.MarketBestOffer:
+                    // These entries consume RptSeq but do not update MBP levels.
                     break;
                 case MDEntryType.SessionHighBid:
                     _statisticsHandler?.UpdateSessionHighBid(incrementEntry);
@@ -255,7 +287,9 @@ namespace Epam.CmeMdp3Handler.Control
                     _statisticsHandler?.UpdateThresholdLimitsAndPriceBandVariation(incrementEntry);
                     break;
                 default:
-                    throw new System.InvalidOperationException($"Unexpected MDEntryType in incremental: {mdEntryType}");
+                    // Return normally so the controller can advance RptSeq and drain the queue.
+                    _channelContext.WarnUnknownEntryType("incremental", entryType, _securityId, incrementEntry.GetUInt32(83));
+                    break;
             }
         }
 

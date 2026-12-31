@@ -4,6 +4,7 @@ using Epam.CmeMdp3Handler.MktData;
 using Epam.CmeMdp3Handler.MktData.Enums;
 using Epam.CmeMdp3Handler.Sbe.Message;
 using Epam.CmeMdp3Handler.Sbe.Schema;
+using Microsoft.Extensions.Logging;
 using static Epam.CmeMdp3Handler.MktData.MdConstants;
 
 namespace Epam.CmeMdp3Handler.Channel
@@ -12,6 +13,7 @@ namespace Epam.CmeMdp3Handler.Channel
     {
         private readonly MdpChannelImpl _channel;
         private readonly MdpMessageTypes _mdpMessageTypes;
+        private readonly HashSet<(string Source, char Value)> _warnedEntryTypes = new();
         private int _gapThreshold;
 
         public ChannelContext(MdpChannelImpl channel, MdpMessageTypes mdpMessageTypes, int gapThreshold)
@@ -22,6 +24,16 @@ namespace Epam.CmeMdp3Handler.Channel
         }
 
         public MdpChannelImpl GetChannel() => _channel;
+
+        internal void WarnUnknownEntryType(string source, char value, int securityId, long rptSeq)
+        {
+            // Packet handling is serialized per channel. Warn once per source and wire value,
+            // even when many instruments or successive recovery snapshots contain the new type.
+            if (!_warnedEntryTypes.Add((source, value))) return;
+            MdpChannelImpl.Logger.LogWarning(
+                "Skipping unknown MDEntryType (269) '{Value}' (0x{Code:X2}) in {Source}: channel={Channel} security={SecurityId} rptSeq={RptSeq}. Further occurrences suppressed.",
+                char.IsControl(value) ? '?' : value, (int)value, source, _channel.GetId(), securityId, rptSeq);
+        }
 
         public InstrumentController? FindInstrumentController(int securityId, string? secDesc)
             => _channel.FindController(securityId, secDesc);

@@ -32,9 +32,12 @@ namespace Epam.CmeMdp3Handler.Control
         }
 
         public bool Push(long rptSeqNum, IncrementalRefreshQueueEntry incrEntry)
+            => Push(rptSeqNum, incrEntry.GroupEntry, incrEntry.IncrPcktSeqNum, incrEntry.MatchEventIndicator, incrEntry.SendingTime);
+
+        internal bool Push(long rptSeqNum, IMdpGroupEntry entry, long packetSeq, short indicator, long sendingTime)
         {
             int pos = (int)(rptSeqNum % _queueSize);
-            bool res = _slots[pos].Put(incrEntry, rptSeqNum);
+            bool res = _slots[pos].Put(rptSeqNum, entry, packetSeq, indicator, sendingTime);
             if (res && rptSeqNum > _lastRptSeqNum)
                 _lastRptSeqNum = rptSeqNum;
             return res;
@@ -59,6 +62,7 @@ namespace Epam.CmeMdp3Handler.Control
             public IMdpGroupEntry GroupEntry;
             public short MatchEventIndicator;
             public long IncrPcktSeqNum;
+            public long SendingTime;
 
             public IncrementalRefreshQueueEntry(IMdpGroupEntry groupEntry)
             {
